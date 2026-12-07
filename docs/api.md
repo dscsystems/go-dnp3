@@ -45,7 +45,7 @@ The root package holds the value types every other package speaks in. It has no
 sessions and no I/O.
 
 ```go
-const Version = "0.5.3"
+const Version = "0.9.1"
 ```
 
 ## Measurements
