@@ -101,6 +101,15 @@ type FileHandler interface {
 	Delete(name string) dnp3.FileStatus
 }
 
+// FileAborter is an optional interface of the writer [FileHandler.OpenWrite]
+// returns. A write that ends without completing — aborted by the master,
+// closed short, timed out or cut off with the connection — calls Abort instead
+// of Close, so that the writer can discard what arrived. Without it Close is
+// called either way.
+type FileAborter interface {
+	Abort() error
+}
+
 // RejectingFileHandler refuses every request.
 //
 // It is what a handler that has not been wired up should be: an outstation
@@ -334,12 +343,16 @@ type transfer struct {
 	done bool
 }
 
-// close releases whichever end of the transfer is open.
-func (t *transfer) close() error {
+// close releases whichever end of the transfer is open. complete says that a
+// write arrived whole and is to be kept.
+func (t *transfer) close(complete bool) error {
 	switch {
 	case t.r != nil:
 		return t.r.Close()
 	case t.w != nil:
+		if a, ok := t.w.(FileAborter); ok && !complete {
+			return a.Abort()
+		}
 		return t.w.Close()
 	}
 	return nil
@@ -602,7 +615,7 @@ func (s *Session) onCloseFile(w io.Writer, r stack.Received, frag app.Fragment) 
 			"last_block_seen", s.file.done)
 	}
 
-	if err := s.closeFile(); err != nil || incomplete {
+	if err := s.endFile(!incomplete); err != nil || incomplete {
 		s.log.Warn("closing a transferred file failed", "name", name, "err", err)
 		// The master needs to know: a write whose close failed has not landed,
 		// whatever the individual blocks reported.
@@ -895,14 +908,17 @@ func (s *Session) onFileWrite(w io.Writer, r stack.Received, frag app.Fragment, 
 	return s.transportStatus(w, r, frag.Header, reply)
 }
 
-// closeFile ends the transfer in flight.
-func (s *Session) closeFile() error {
+// closeFile ends the transfer in flight without committing a write.
+func (s *Session) closeFile() error { return s.endFile(false) }
+
+// endFile ends the transfer in flight; complete is as for transfer.close.
+func (s *Session) endFile(complete bool) error {
 	t := s.file
 	if t == nil {
 		return nil
 	}
 	s.file = nil
-	return t.close()
+	return t.close(complete)
 }
 
 // checkFileTimeout abandons a transfer the master has stopped talking about.

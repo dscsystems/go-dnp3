@@ -319,6 +319,9 @@ func (w *memWriter) Write(p []byte) (int, error) {
 	return w.buf.Write(p)
 }
 
+// Abort discards what arrived, leaving the file as it was.
+func (w *memWriter) Abort() error { return nil }
+
 func (w *memWriter) Close() error {
 	if w.over {
 		return nil // nothing is installed; the master was told at the time
