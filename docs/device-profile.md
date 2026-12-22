@@ -247,7 +247,9 @@ thing to check when values look wrong.
 | Point indexes received | Full 32-bit width, from four-octet ranges and index prefixes |
 | Unsolicited handling | Yes, separate sequence space, duplicate detection |
 | Commands | Direct operate, direct operate no-reply, select-before-operate |
-| Command results | Per-point status; a partial success is reported as a failure |
+| Command results | Per-point status; a partial success is reported as a failure, and so is an echo that does not account for every command as sent |
+| Cancellation | An unsent request is discarded and a chain goes no further; a transmitted request cannot be recalled |
+| File transfer | Responses matched by request identifier, handle and block; the declared write size is enforced; a cancelled or failed transfer releases its handle |
 | Clock synchronisation | LAN (write time) and serial (delay-measure first) |
 | Restart detection | Re-runs the startup sequence, guarded against re-entry |
 | Deadband writes | Yes, g34v3 |
@@ -278,7 +280,8 @@ Without a policy, none of them applies. See [security.md](security.md).
 
 Verified against opendnp3, in both directions. The recorded run built
 opendnp3 natively rather than in the container `make interop-build` produces;
-[interop-results.md](interop-results.md) says how it differed:
+[interop-results.md](interop-results.md) says how it differed, and records the
+run against a commercial SCADA gateway, feature by feature:
 
 | Peer | Version | Our master → their outstation | Their master → our outstation |
 | --- | --- | --- | --- |

@@ -310,7 +310,12 @@ cfg.Files = outstation.FileConfig{Handler: files}
 
 A refusal wraps `dnp3.ErrFileTransfer` and names the status; a device without
 file transfer gives `dnp3.ErrNotSupported`. **A transfer holds the session for
-its whole duration** — polls wait behind it.
+its whole duration** — polls wait behind it. `WriteFile` reads exactly the
+declared size; a shorter source is an error.
+
+**Cancellation**: ending a request's context discards it if unsent and stops any
+further step (no OPERATE after a cancelled SELECT). It cannot recall what was
+already transmitted, so read the status point after a cancelled control.
 
 **Read what a device is** (group 0)
 

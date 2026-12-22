@@ -1,7 +1,53 @@
 # Interoperability results
 
-What was run against opendnp3, when, and what that does and does not show. The
-suite in `interop/` is the thing to rerun; this records one run of it.
+What was run against other implementations, when, and what that does and does
+not show.
+
+## Features against independent implementations
+
+"Yes" means exercised in one of the two runs below. Anything else rests on this
+project's own tests, where both ends are go-dnp3 or a scripted peer.
+
+| Feature | opendnp3 3.1.2 | SCADA Data Gateway 5.2.2 |
+| --- | --- | --- |
+| TCP, unconfirmed link | Yes | Yes |
+| TCP with link confirms, TCP with the connection reversed | No | Yes |
+| UDP, TLS, serial | No | Yes (serial over pseudo terminals) |
+| SAv5 | No | Yes, both directions |
+| Binary, counter, analog points and events | Yes | Yes |
+| Frozen counter, output status | Yes | Yes |
+| Double-bit | No | Yes |
+| Octet strings (g110/g111) | Yes | Outstation side of the gateway only |
+| Static and event variations, floating point | Partly | Yes |
+| Unsolicited, fragmentation, event overflow, quality flags | No | Yes |
+| CROB and analog output, select, direct and no-reply | Partly | Yes |
+| Command events (g13/g43) | No | Yes |
+| Time synchronisation, restart | Yes (time) | Yes |
+| Class, range and periodic reads, freeze, deadband write | Class reads | Yes |
+| File transfer, device attributes | No | No |
+| Data sets, virtual terminal, configuration activation | No | No |
+
+## SCADA Data Gateway
+
+| | |
+| --- | --- |
+| Date | 2026-12-22 |
+| go-dnp3 | the unreleased changes listed in the [changelog](../CHANGELOG.md) |
+| Peer | Triangle MicroWorks SCADA Data Gateway 5.2.2, native Linux installation |
+| Directions | its master against our outstation, and our master against its outstation |
+| Result | all 34 tests passed |
+
+The suite is not part of this repository, because it needs a licensed product.
+Not every row above was run in both directions: SDG's configuration decides what
+each of its two ends can send. Its master has no octet string points, and its
+outstation declines device attributes, files and freeze requests. It offered no
+configuration for data sets, file transfer, configuration activation or virtual
+terminals. The master's file response checks have therefore been tried only
+against go-dnp3 and a scripted peer.
+
+## opendnp3
+
+The suite in `interop/` is the thing to rerun; this records one run of it.
 
 | | |
 | --- | --- |
@@ -47,14 +93,15 @@ error, warning or malformed-data message:
 g1v2, g2v2, g10v2, g11v2, g12v1, g20v1, g21v1, g22v5, g30v5, g32v7, g40v1,
 g40v3, g42v3, g42v7, g80v1.
 
-## What this does not show
+## What the opendnp3 run does not show
 
 - **File transfer (g70) and device attributes (g0).** opendnp3 3.1.2 implements
-  neither, so no run against it can cover them, and no other implementation has
-  been tried.
+  neither, so no run against it can cover them.
 - **Anything added since.** Command events (g13/g43), `FREEZE_AT_TIME`, event
   reads by group and variation, and relative-time events with a CTO were not
   exercised against opendnp3.
 - **Link-layer confirmations, serial, UDP and TLS.** The run was plain TCP with
   unconfirmed link frames.
-- **Any other vendor's device.**
+
+The SDG run above covers some of this. Neither covers file transfer or device
+attributes, and neither says anything about other vendors' devices.

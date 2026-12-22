@@ -162,6 +162,22 @@ func TestVirtualTerminalWriteAndEvent(t *testing.T) {
 	}
 }
 
+// Naming a terminal the device does not have is flagged, and so is reading
+// terminals from a device with none.
+func TestVirtualTerminalReadOfMissingPointsIsFlagged(t *testing.T) {
+	h := newHarness(t, outstation.Config{Database: outstation.DatabaseConfig{VirtualTerminal: 2, DefaultClass: dnp3.ClassNone}}, nil)
+	if r := h.request(app.FuncRead, app.ReadRange(112, 0, 0, 5)); !r.Header.IIN.Has(app.IINParameterError) {
+		t.Errorf("range past the end: IIN = %v, want PARAMETER_ERROR", r.Header.IIN)
+	}
+	if r := h.request(app.FuncRead, app.ReadRange(112, 0, 0, 1)); r.Header.IIN.Has(app.IINParameterError) {
+		t.Errorf("valid range: IIN = %v", r.Header.IIN)
+	}
+	none := newHarness(t, outstation.Config{Database: smallDB()}, nil)
+	if r := none.request(app.FuncRead, app.ReadRange(112, 0, 0, 0)); !r.Header.IIN.Has(app.IINObjectUnknown) {
+		t.Errorf("no terminals: IIN = %v, want OBJECT_UNKNOWN", r.Header.IIN)
+	}
+}
+
 // A static read of a virtual terminal returns what it last held, in the
 // variation that is its length.
 func TestVirtualTerminalStaticReadReturnsTheLastInput(t *testing.T) {

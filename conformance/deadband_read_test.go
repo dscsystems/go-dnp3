@@ -28,18 +28,19 @@ func TestReadAnalogDeadbands(t *testing.T) {
 		req       app.ObjectHeader
 		variation uint8
 		data      []byte
+		missing   bool // the request names points the device does not have
 	}{
 		{"all objects, default variation", app.ReadAllObjects(34, 0), 3,
-			[]byte{0, 0, 0, 0, 0x00, 0x00, 0xC9, 0x42, 0, 0, 0, 0}},
-		{"range, 16-bit", app.ReadRange(34, 1, 1, 1), 1, []byte{101, 0}},
+			[]byte{0, 0, 0, 0, 0x00, 0x00, 0xC9, 0x42, 0, 0, 0, 0}, false},
+		{"range, 16-bit", app.ReadRange(34, 1, 1, 1), 1, []byte{101, 0}, false},
 		{"range past the end, 32-bit", app.ReadRange(34, 2, 1, 200), 2,
-			[]byte{101, 0, 0, 0, 0, 0, 0, 0}},
+			[]byte{101, 0, 0, 0, 0, 0, 0, 0}, true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := h.request(app.FuncRead, tc.req)
-			if resp.Header.IIN.HasError() {
-				t.Fatalf("IIN = %v", resp.Header.IIN)
+			if got := resp.Header.IIN.Has(app.IINParameterError); got != tc.missing {
+				t.Fatalf("IIN = %v, want PARAMETER_ERROR %t", resp.Header.IIN, tc.missing)
 			}
 			if len(resp.Objects) != 1 {
 				t.Fatalf("%d object headers, want 1", len(resp.Objects))

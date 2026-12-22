@@ -1,6 +1,7 @@
 package master
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strings"
@@ -112,14 +113,23 @@ type CommandResult struct {
 	// Commands echoes what was sent, so a caller logging a failure has the
 	// point index to hand.
 	Commands []Command
+
+	// mismatch is the first way the echo differed from the request.
+	mismatch string
 }
 
 // OK reports whether every command succeeded.
 //
 // A multi-command request can partially succeed, and treating that as success
-// would tell an operator a breaker operated when it did not.
+// would tell an operator a breaker operated when it did not. For the same
+// reason the echo must account for every command that was sent: an
+// outstation that answers for only some of them, or for something else, has
+// not confirmed the request.
 func (r CommandResult) OK() bool {
-	if len(r.Statuses) == 0 {
+	if r.mismatch != "" || len(r.Statuses) == 0 {
+		return false
+	}
+	if len(r.Commands) > 0 && len(r.Statuses) != len(r.Commands) {
 		return false
 	}
 	for _, s := range r.Statuses {
@@ -153,6 +163,12 @@ func (r CommandResult) Err() error {
 			idx = r.Commands[i].Index
 		}
 		fmt.Fprintf(&b, "index %d: %s", idx, s)
+	}
+	if r.mismatch != "" {
+		if b.Len() > 0 {
+			b.WriteString("; ")
+		}
+		b.WriteString(r.mismatch)
 	}
 	return fmt.Errorf("master: command failed: %s", b.String())
 }
@@ -225,9 +241,16 @@ func buildCommands(b *app.Builder, cmds []Command) error {
 	return nil
 }
 
-// parseCommandStatuses reads the statuses out of an outstation's echo.
-func parseCommandStatuses(frag app.Fragment) []dnp3.CommandStatus {
-	var out []dnp3.CommandStatus
+// commandEcho is one command object as an outstation echoed it.
+type commandEcho struct {
+	gv    objects.GroupVar
+	index int    // -1 when the object carried no index prefix
+	data  []byte // the object, status octet last
+}
+
+// parseCommandEcho reads the command objects out of an outstation's echo.
+func parseCommandEcho(frag app.Fragment) []commandEcho {
+	var out []commandEcho
 
 	for _, h := range frag.Objects {
 		d, ok := objects.Lookup(objects.GV(h.Group, h.Variation))
@@ -249,16 +272,65 @@ func parseCommandStatuses(frag app.Fragment) []dnp3.CommandStatus {
 			if off+prefixLen+size > len(h.Data) {
 				break
 			}
-			// The status is the last octet of every command object.
-			out = append(out, dnp3.CommandStatus(h.Data[off+prefixLen+size-1]))
+			index := -1
+			if prefixLen > 0 {
+				index = 0
+				for i := prefixLen - 1; i >= 0; i-- {
+					index = index<<8 | int(h.Data[off+i])
+				}
+			}
+			out = append(out, commandEcho{
+				gv:    objects.GV(h.Group, h.Variation),
+				index: index,
+				data:  bytes.Clone(h.Data[off+prefixLen : off+prefixLen+size]),
+			})
 			off += prefixLen + size
 		}
 	}
 	return out
 }
 
+// check fills in the result from what has been echoed so far, matching the
+// echo to the request position by position. A command the echo does not
+// account for is reported as UNDEFINED.
+func (r *CommandResult) check(echo []commandEcho) {
+	r.Statuses, r.mismatch = nil, ""
+	if len(echo) == 0 {
+		return
+	}
+
+	differ := func(format string, args ...any) {
+		if r.mismatch == "" {
+			r.mismatch = fmt.Sprintf(format, args...)
+		}
+	}
+	for i, c := range r.Commands {
+		status := dnp3.CommandUndefined
+		switch {
+		case i >= len(echo):
+			differ("index %d was not echoed", c.Index)
+		case echo[i].gv != c.gv || echo[i].index != int(c.Index) || len(echo[i].data) != len(c.data):
+			differ("the echo of index %d is for a different object or point", c.Index)
+		default:
+			last := len(c.data) - 1
+			status = dnp3.CommandStatus(echo[i].data[last])
+			// A refusal stands on its status. A success is only a success
+			// for the command that was sent.
+			if status.OK() && !bytes.Equal(echo[i].data[:last], c.data[:last]) {
+				status = dnp3.CommandUndefined
+				differ("the echo of index %d changed the command", c.Index)
+			}
+		}
+		r.Statuses = append(r.Statuses, status)
+	}
+	if len(echo) > len(r.Commands) {
+		differ("%d command objects echoed for %d sent", len(echo), len(r.Commands))
+	}
+}
+
 // newCommandTask builds the task for one command request.
 func newCommandTask(fc app.FuncCode, cmds []Command, result *CommandResult) *task {
+	var echo []commandEcho
 	return &task{
 		name:     "command-" + fc.String(),
 		funcCode: fc,
@@ -267,7 +339,8 @@ func newCommandTask(fc app.FuncCode, cmds []Command, result *CommandResult) *tas
 			return buildCommands(b, cmds)
 		},
 		onFragment: func(frag app.Fragment) {
-			result.Statuses = append(result.Statuses, parseCommandStatuses(frag)...)
+			echo = append(echo, parseCommandEcho(frag)...)
+			result.check(echo)
 		},
 	}
 }

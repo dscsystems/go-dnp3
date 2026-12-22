@@ -92,17 +92,60 @@ func fileObject(frag app.Fragment, variation uint8) ([]byte, bool) {
 	return nil, false
 }
 
-// statusObject pulls the g70v6 an outstation reports a failed block with.
-func statusObject(frag app.Fragment) (objects.FileTransportStatus, bool) {
-	obj, ok := fileObject(frag, 6)
-	if !ok {
-		return objects.FileTransportStatus{}, false
+// statusObject pulls the g70v6 an outstation reports a block with. An object
+// that is there but cannot be read is an error, not an absent status.
+func statusObject(frag app.Fragment) (st objects.FileTransportStatus, present bool, err error) {
+	for _, h := range frag.Objects {
+		if h.Group != 70 || h.Variation != 6 {
+			continue
+		}
+		obj, err := app.FirstFreeFormatObject(h)
+		if err != nil {
+			return st, true, err
+		}
+		st, err = objects.ParseFileTransportStatus(obj)
+		return st, true, err
 	}
-	st, err := objects.ParseFileTransportStatus(obj)
+	return st, false, nil
+}
+
+// commandStatus reads the g70v4 answering an open, close or delete, and
+// records why if it is missing, answers another request or reports a failure.
+func (t *transfer) commandStatus(frag app.Fragment, doing string) (objects.FileCommandStatus, bool) {
+	obj, ok := fileObject(frag, 4)
+	if !ok {
+		t.fail(fmt.Errorf("master: %s %q: the response carried no file status: %w",
+			doing, t.name, dnp3.ErrMalformed))
+		return objects.FileCommandStatus{}, false
+	}
+	st, err := objects.ParseFileCommandStatus(obj)
 	if err != nil {
-		return objects.FileTransportStatus{}, false
+		t.fail(fmt.Errorf("master: %s %q: %w", doing, t.name, err))
+		return st, false
+	}
+	if st.RequestID != t.requestID {
+		t.fail(fmt.Errorf("master: %s %q: the response answers request %d, not %d: %w",
+			doing, t.name, st.RequestID, t.requestID, dnp3.ErrMalformed))
+		return st, false
+	}
+	if st.Status != dnp3.FileSuccess {
+		t.refused = st.Status
+		t.fail(fmt.Errorf("master: %s %q: %w%s", doing, t.name, st.Status.Err(), statusText(st.Text)))
+		return st, false
 	}
 	return st, true
+}
+
+// release returns the task that lets go of an open handle, or nil. A write is
+// aborted: closing is what would commit the part that arrived.
+func (t *transfer) release() *task {
+	if t.handle == 0 || t.closed {
+		return nil
+	}
+	if t.write {
+		return newFileAbortTask(t)
+	}
+	return newFileCloseTask(t)
 }
 
 // checkSupported turns "I do not implement this" into an error the caller can
@@ -122,9 +165,11 @@ func (t *transfer) checkSupported(iin app.IIN, step string) {
 // newFileOpenTask opens a file and records the handle the outstation issues.
 func newFileOpenTask(t *transfer, mode dnp3.FileMode, blockSize uint16, next func() *task) *task {
 	return &task{
-		name:     "file-open",
-		funcCode: app.FuncOpenFile,
-		priority: priorityCommand,
+		name:        "file-open",
+		funcCode:    app.FuncOpenFile,
+		priority:    priorityCommand,
+		abandon:     t.release,
+		bookkeeping: true,
 		build: func(b *app.Builder) error {
 			h, err := app.FreeFormat(70, 3, objects.AppendFileCommand(nil, objects.FileCommand{
 				Name:         t.name,
@@ -140,19 +185,11 @@ func newFileOpenTask(t *transfer, mode dnp3.FileMode, blockSize uint16, next fun
 			return b.AddObject(h)
 		},
 		onFragment: func(frag app.Fragment) {
-			obj, ok := fileObject(frag, 4)
+			if _, ok := fileObject(frag, 4); !ok {
+				return // onDone reports the missing handle
+			}
+			st, ok := t.commandStatus(frag, "opening")
 			if !ok {
-				return
-			}
-			st, err := objects.ParseFileCommandStatus(obj)
-			if err != nil {
-				t.fail(fmt.Errorf("master: file open: %w", err))
-				return
-			}
-			if st.Status != dnp3.FileSuccess {
-				t.refused = st.Status
-				t.fail(fmt.Errorf("master: opening %q: %w%s",
-					t.name, st.Status.Err(), statusText(st.Text)))
 				return
 			}
 
@@ -186,6 +223,7 @@ func newFileReadTask(t *transfer, next func() *task) *task {
 		name:     "file-read",
 		funcCode: app.FuncRead,
 		priority: priorityCommand,
+		abandon:  t.release,
 		build: func(b *app.Builder) error {
 			h, err := app.FreeFormat(70, 5, objects.AppendFileTransport(nil, objects.FileTransport{
 				Handle: t.handle,
@@ -197,7 +235,10 @@ func newFileReadTask(t *transfer, next func() *task) *task {
 			return b.AddObject(h)
 		},
 		onFragment: func(frag app.Fragment) {
-			if st, ok := statusObject(frag); ok {
+			if st, present, err := statusObject(frag); err != nil {
+				t.fail(fmt.Errorf("master: reading %q block %d: %w", t.name, t.block, err))
+				return
+			} else if present {
 				t.fail(fmt.Errorf("master: reading %q block %d: %w%s",
 					t.name, t.block, st.Status.Err(), statusText(st.Text)))
 				return
@@ -212,6 +253,11 @@ func newFileReadTask(t *transfer, next func() *task) *task {
 			block, err := objects.ParseFileTransport(obj)
 			if err != nil {
 				t.fail(fmt.Errorf("master: reading %q: %w", t.name, err))
+				return
+			}
+			if block.Handle != t.handle {
+				t.fail(fmt.Errorf("master: reading %q: data for handle %d arrived, not %d: %w",
+					t.name, block.Handle, t.handle, dnp3.ErrMalformed))
 				return
 			}
 			if block.Block != t.block {
@@ -248,6 +294,7 @@ func newFileWriteTask(t *transfer, data []byte, last bool, next func() *task) *t
 		name:     "file-write",
 		funcCode: app.FuncWrite,
 		priority: priorityCommand,
+		abandon:  t.release,
 		build: func(b *app.Builder) error {
 			h, err := app.FreeFormat(70, 5, objects.AppendFileTransport(nil, objects.FileTransport{
 				Handle: t.handle,
@@ -261,8 +308,12 @@ func newFileWriteTask(t *transfer, data []byte, last bool, next func() *task) *t
 			return b.AddObject(h)
 		},
 		onFragment: func(frag app.Fragment) {
-			st, ok := statusObject(frag)
-			if !ok {
+			st, present, err := statusObject(frag)
+			if err != nil {
+				t.fail(fmt.Errorf("master: writing %q block %d: %w", t.name, t.block, err))
+				return
+			}
+			if !present {
 				// Some outstations acknowledge a block with an empty response.
 				// Taking silence for success is the only reading that lets
 				// them work, and a real failure still surfaces at the close.
@@ -272,6 +323,11 @@ func newFileWriteTask(t *transfer, data []byte, last bool, next func() *task) *t
 				t.refused = st.Status
 				t.fail(fmt.Errorf("master: writing %q block %d: %w%s",
 					t.name, t.block, st.Status.Err(), statusText(st.Text)))
+				return
+			}
+			if st.Handle != t.handle || st.Block != t.block {
+				t.fail(fmt.Errorf("master: writing %q: handle %d block %d was acknowledged, not handle %d block %d: %w",
+					t.name, st.Handle, st.Block, t.handle, t.block, dnp3.ErrMalformed))
 			}
 		},
 		onDone: func(iin app.IIN) {
@@ -294,9 +350,11 @@ func newFileWriteTask(t *transfer, data []byte, last bool, next func() *task) *t
 // newFileCloseTask ends a transfer.
 func newFileCloseTask(t *transfer) *task {
 	return &task{
-		name:     "file-close",
-		funcCode: app.FuncCloseFile,
-		priority: priorityCommand,
+		name:        "file-close",
+		funcCode:    app.FuncCloseFile,
+		priority:    priorityCommand,
+		abandon:     t.release,
+		bookkeeping: true,
 		build: func(b *app.Builder) error {
 			h, err := app.FreeFormat(70, 4, objects.AppendFileCommandStatus(nil, objects.FileCommandStatus{
 				Handle:    t.handle,
@@ -308,21 +366,11 @@ func newFileCloseTask(t *transfer) *task {
 			return b.AddObject(h)
 		},
 		onFragment: func(frag app.Fragment) {
-			obj, ok := fileObject(frag, 4)
-			if !ok {
-				return
-			}
-			st, err := objects.ParseFileCommandStatus(obj)
-			if err != nil {
-				t.fail(fmt.Errorf("master: closing %q: %w", t.name, err))
-				return
-			}
-			if st.Status != dnp3.FileSuccess {
-				t.refused = st.Status
-				// A close that fails on a write means the file did not land,
-				// however well the blocks went.
-				t.fail(fmt.Errorf("master: closing %q: %w%s",
-					t.name, st.Status.Err(), statusText(st.Text)))
+			// A close that fails on a write means the file did not land,
+			// however well the blocks went.
+			if st, ok := t.commandStatus(frag, "closing"); ok && st.Handle != t.handle {
+				t.fail(fmt.Errorf("master: closing %q: handle %d was closed, not %d: %w",
+					t.name, st.Handle, t.handle, dnp3.ErrMalformed))
 			}
 		},
 		onDone: func(app.IIN) { t.closed = true },
@@ -368,20 +416,7 @@ func newFileDeleteTask(t *transfer) *task {
 			return b.AddObject(h)
 		},
 		onFragment: func(frag app.Fragment) {
-			obj, ok := fileObject(frag, 4)
-			if !ok {
-				return
-			}
-			st, err := objects.ParseFileCommandStatus(obj)
-			if err != nil {
-				t.fail(fmt.Errorf("master: deleting %q: %w", t.name, err))
-				return
-			}
-			if st.Status != dnp3.FileSuccess {
-				t.refused = st.Status
-				t.fail(fmt.Errorf("master: deleting %q: %w%s",
-					t.name, st.Status.Err(), statusText(st.Text)))
-			}
+			t.commandStatus(frag, "deleting")
 		},
 		onDone: func(iin app.IIN) { t.checkSupported(iin, "delete") },
 	}
@@ -409,7 +444,7 @@ func newFileInfoTask(t *transfer, info *dnp3.FileInfo) *task {
 			if obj, ok := fileObject(frag, 4); ok {
 				// The outstation answered with a status instead of a
 				// descriptor, which is how it says the file is not there.
-				if st, err := objects.ParseFileCommandStatus(obj); err == nil {
+				if st, err := objects.ParseFileCommandStatus(obj); err == nil && st.RequestID == t.requestID {
 					t.fail(fmt.Errorf("master: file info for %q: %w%s",
 						t.name, st.Status.Err(), statusText(st.Text)))
 					return
@@ -424,6 +459,11 @@ func newFileInfoTask(t *transfer, info *dnp3.FileInfo) *task {
 			d, err := objects.ParseFileDescriptor(obj)
 			if err != nil {
 				t.fail(fmt.Errorf("master: file info for %q: %w", t.name, err))
+				return
+			}
+			if d.RequestID != t.requestID {
+				t.fail(fmt.Errorf("master: file info for %q: the response answers request %d, not %d: %w",
+					t.name, d.RequestID, t.requestID, dnp3.ErrMalformed))
 				return
 			}
 			*info = d.Info()

@@ -1752,7 +1752,10 @@ func (s *Session) readDeadbands(b *responseBuilder, h app.ObjectHeader) {
 	}
 	if !forEachPointRun(h, func(start, stop uint16) { s.db.eachRun(dnp3.TypeAnalog, start, stop, points) }) {
 		s.iin = s.iin.Set(app.IINParameterError)
+		return
 	}
+	// The points that exist are reported; naming ones that do not is flagged.
+	s.checkStaticRead(dnp3.TypeAnalog, h)
 }
 
 // appendDeadband encodes one group 34 value, saturating at the range of the

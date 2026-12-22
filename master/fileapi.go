@@ -82,7 +82,9 @@ func (s *Session) ReadFileBytes(ctx context.Context, name string) ([]byte, error
 //
 // The size has to be declared up front because the open command carries it:
 // an outstation deciding whether it has room for a firmware image asks before
-// the first block, not after the last.
+// the first block, not after the last. Exactly size octets are read from src;
+// anything after them is left unread, and src ending early fails the transfer,
+// which is then aborted.
 func (s *Session) WriteFile(ctx context.Context, name string, src io.Reader, size uint32) error {
 	return s.writeFile(ctx, name, src, size, dnp3.FileModeWrite)
 }
@@ -108,18 +110,23 @@ func (s *Session) writeFile(ctx context.Context, name string, src io.Reader, siz
 	// never held in memory whole.
 	var writeStep func() *task
 	writeStep = func() *task {
-		buf := make([]byte, t.blockSize)
-		n, err := io.ReadFull(src, buf)
-		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-			t.fail(fmt.Errorf("master: reading %q to send: %w", name, err))
+		// The declared size bounds what is taken from src, and src ending
+		// before it is a failure: the outstation was promised that much.
+		remaining := uint64(size) - t.transferred
+		buf := make([]byte, min(uint64(t.blockSize), remaining))
+		if n, err := io.ReadFull(src, buf); err != nil {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			t.fail(fmt.Errorf("master: reading %q to send: %d of %d octets: %w",
+				name, t.transferred+uint64(n), size, err))
 			return nil
 		}
 
-		// Short means the source is exhausted, so this is the final block. An
-		// empty file still sends one: the last-block flag is what tells the
-		// outstation the transfer is complete.
-		last := n < len(buf)
-		return newFileWriteTask(t, buf[:n], last, func() *task {
+		// An empty file still sends one block: the last-block flag is what
+		// tells the outstation the transfer is complete.
+		last := uint64(len(buf)) == remaining
+		return newFileWriteTask(t, buf, last, func() *task {
 			if t.last {
 				return newFileCloseTask(t)
 			}
@@ -193,6 +200,11 @@ func (s *Session) runTransfer(ctx context.Context, t *transfer, first *task) err
 		first = newFileAuthTask(t, *s.cfg.FileCredentials, first)
 	}
 	err := s.run(ctx, first)
+	if first.op.isCancelled() {
+		// The session goroutine releases a cancelled transfer and may still
+		// be doing so: its state is not ours to read.
+		return err
+	}
 	if err == nil {
 		err = t.err
 	}

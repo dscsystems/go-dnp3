@@ -144,7 +144,9 @@ func (s *Session) readTerminals(b *responseBuilder, h app.ObjectHeader) {
 		}
 	}) {
 		s.iin = s.iin.Set(app.IINParameterError)
+		return
 	}
+	s.checkStaticRead(dnp3.TypeVirtualTerminal, h)
 }
 
 func (s *Session) writeTerminals(h app.ObjectHeader) {
