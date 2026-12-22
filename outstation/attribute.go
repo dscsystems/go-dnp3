@@ -60,7 +60,7 @@ func buildAttributes(cfg Config) attributeStore {
 // to poll. Everything else about a device — who made it, what it is called —
 // is the application's to say.
 func derivedAttributes(cfg Config) []dnp3.Attribute {
-	db := cfg.Database
+	db := cfg.Database.resolved()
 
 	counts := []struct {
 		variation uint8

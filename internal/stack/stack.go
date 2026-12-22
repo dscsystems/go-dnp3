@@ -77,6 +77,9 @@ type Stack struct {
 	// served, and reports a refusal itself. Both are nil unless security reporting is on.
 	observe func(Observation)
 	admit   func(link.Header) bool
+
+	// linkStatus, when set, is told the source of each link status request.
+	linkStatus func(source uint16)
 }
 
 // ObsKind says what an [Observation] is about.
@@ -117,6 +120,10 @@ type Observation struct {
 func (s *Stack) SetObserver(observe func(Observation), admit func(link.Header) bool) {
 	s.observe, s.admit = observe, admit
 }
+
+// OnLinkStatusRequest has fn called with the source address of each link status
+// request the stack answers.
+func (s *Stack) OnLinkStatusRequest(fn func(source uint16)) { s.linkStatus = fn }
 
 // New returns a stack for one connection.
 func New(cfg Config) *Stack {
@@ -405,6 +412,9 @@ func (s *Stack) drain(w io.Writer, fn func(Received)) error {
 			res := s.sec.OnFrame(f)
 			if s.observe != nil && res.Note != link.NoteNone {
 				s.observe(Observation{Kind: ObsSecondary, Header: f.Header, Note: res.Note})
+			}
+			if s.linkStatus != nil && res.Note == link.NoteRequestLinkStatus {
+				s.linkStatus(f.Header.Src)
 			}
 			if res.Reply != nil {
 				// A separate buffer from the transmit path: answering an

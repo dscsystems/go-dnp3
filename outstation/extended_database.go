@@ -17,13 +17,13 @@ func (db *Database) FrozenAnalog(index uint16) (dnp3.Analog, PointConfig, bool) 
 func (db *Database) UpdateFrozenAnalog(index uint16, v dnp3.Analog) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	if int(index) < len(db.frozenAnalog) {
+	if present(db.frozenAnalog, int(index)) {
 		db.setFrozenAnalog(index, v, false)
 	}
 }
 
 // setFrozenAnalog is setFrozen for a frozen analog: its deadband decides
-// whether a stored value reports, and a freeze always does.
+// whether a stored value reports, and a freeze always does when freeze is set.
 func (db *Database) setFrozenAnalog(index uint16, v dnp3.Analog, freeze bool) {
 	p := &db.frozenAnalog[index]
 	flagsChanged := p.value.Flags != v.Flags
@@ -50,9 +50,12 @@ func (db *Database) freezeAnalogsRange(start, stop uint16, at dnp3.Timestamp, cl
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	for i := int(start); i <= int(stop) && i < min(len(db.analog), len(db.frozenAnalog)); i++ {
+		if !present(db.analog, i) || !present(db.frozenAnalog, i) {
+			continue
+		}
 		v := db.analog[i].value
 		v.Time = at
-		db.setFrozenAnalog(uint16(i), v, true)
+		db.setFrozenAnalog(uint16(i), v, !db.cfg.FrozenEventsOnChange)
 		if clear {
 			p := &db.analog[i]
 			v.Value = 0
@@ -90,7 +93,7 @@ func (db *Database) UpdateTimeAndInterval(index uint16, v dnp3.TimeAndInterval) 
 func (db *Database) UpdateVirtualTerminal(index uint16, v []byte) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	if int(index) >= len(db.terminal) || len(v) == 0 || len(v) > 255 {
+	if !present(db.terminal, int(index)) || len(v) == 0 || len(v) > 255 {
 		return
 	}
 	p := &db.terminal[index]

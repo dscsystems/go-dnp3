@@ -380,8 +380,7 @@ func (s *Session) controlExists(group uint8, index uint16) bool {
 	if op, ok := s.cmds.(OutputPoints); ok {
 		return op.HasOutput(pt, index)
 	}
-	n := typeCount(s.db.Counts(), pt)
-	return n == 0 || int(index) < n
+	return s.db.count(pt) == 0 || s.db.has(pt, index)
 }
 
 // runCommand decodes one command object and hands it to the handler.
