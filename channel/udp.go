@@ -32,15 +32,21 @@ type UDPConfig struct {
 	// LocalAddr is the address to bind. Empty binds an ephemeral port on all
 	// interfaces, which is what a master normally wants.
 	LocalAddr string
-	// RemoteAddr is where to send. Empty means reply to whoever writes first,
-	// which is what an outstation normally wants.
+	// RemoteAddr is where to send. Empty means reply to wherever the last
+	// datagram came from, which is what an outstation normally wants: a master
+	// that comes back on a new source port is answered there. Each new sender
+	// is put to the session's security policy, if it has one, before it is
+	// served. The channel has one peer at a time, so masters whose requests
+	// overlap need a channel each.
 	RemoteAddr string
 
 	// PinPeer drops datagrams from anyone but the peer: RemoteAddr when it is
 	// set, otherwise whoever wrote first. Without it a datagram socket takes
-	// requests from any host that can reach the port, while its replies keep
-	// going to the first peer — so anyone can operate the outstation without
-	// ever seeing an answer.
+	// requests from any host that can reach the port, unless the security
+	// policy refuses it. With RemoteAddr set the replies still go there, so
+	// such a host operates the outstation without seeing an answer; without
+	// it the replies, unsolicited responses included, follow the last sender.
+	// A master that changes its source port is locked out while this is set.
 	PinPeer bool
 }
 
@@ -183,30 +189,9 @@ func (u *udpConn) Read(p []byte) (int, error) {
 			return 0, err
 		}
 
-		// Learn the peer from the first datagram, so an outstation can answer
-		// a master it was not configured with — once the session's policy,
-		// if it has one, has accepted it.
-		u.ch.mu.Lock()
-		learning := u.ch.remote == nil
-		u.ch.mu.Unlock()
-		if learning && !u.admitPeer(unmap(addr.AddrPort())) {
+		if !u.accept(addr, n == 0) {
 			u.ch.dropped.Add(1)
 			continue
-		}
-		u.ch.mu.Lock()
-		if u.ch.remote == nil {
-			u.ch.remote = addr
-		}
-		remote := u.ch.remote
-		u.ch.mu.Unlock()
-
-		if !sameUDPAddr(addr, remote) {
-			u.ch.foreign.Add(1)
-			u.ch.foreignSource(addr, remote)
-			if u.ch.cfg.PinPeer {
-				u.ch.dropped.Add(1)
-				continue
-			}
 		}
 
 		u.pending = u.rbuf[:n] // an empty datagram loops round for the next
@@ -217,8 +202,47 @@ func (u *udpConn) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// SetPeerCheck installs a check run on the peer this connection learns from
-// its first datagram, before anything from it is delivered. A session's
+// accept decides whether a datagram from addr is delivered, and makes addr the
+// peer when there is none yet or when the channel follows its senders. An
+// empty datagram carries no request, so it never changes the peer.
+func (u *udpConn) accept(addr *net.UDPAddr, empty bool) bool {
+	c := u.ch
+	c.mu.Lock()
+	peer := c.remote
+	c.mu.Unlock()
+	if peer != nil && sameUDPAddr(addr, peer) {
+		return true
+	}
+
+	follows := c.cfg.RemoteAddr == "" && !c.cfg.PinPeer
+	if !empty && (peer == nil || follows) {
+		if !u.admitPeer(unmap(addr.AddrPort())) {
+			return false
+		}
+		c.mu.Lock()
+		c.remote = addr
+		c.mu.Unlock()
+		if peer != nil {
+			c.foreign.Add(1)
+			c.foreignSource(addr, peer, secevent.Observed, "delivered, and replies now go there")
+		}
+		return true
+	}
+	if peer == nil {
+		return true // empty, from nobody in particular: there is nothing to deliver
+	}
+
+	c.foreign.Add(1)
+	if c.cfg.PinPeer {
+		c.foreignSource(addr, peer, secevent.Blocked, "dropped")
+		return false
+	}
+	c.foreignSource(addr, peer, secevent.Observed, "delivered")
+	return true
+}
+
+// SetPeerCheck installs a check run on each peer this connection learns from
+// the datagrams it receives, before anything from that peer is delivered. A session's
 // security policy uses it to apply its allowlist and MAC pinning to a peer
 // it could not know when the connection opened. It is called on the reading
 // goroutine.
@@ -309,13 +333,9 @@ func (u *udpConn) send(p []byte) (int, error) {
 func (u *udpConn) Close() error { return nil }
 
 // foreignSource reports a datagram from someone other than the peer.
-func (c *udpChannel) foreignSource(from, peer *net.UDPAddr) {
+func (c *udpChannel) foreignSource(from, peer *net.UDPAddr, action secevent.Action, what string) {
 	if !c.sec.enabled() {
 		return
-	}
-	action, what := secevent.Observed, "delivered"
-	if c.cfg.PinPeer {
-		action, what = secevent.Blocked, "dropped"
 	}
 	c.sec.emit(secevent.Event{
 		Kind: secevent.KindConnUDPForeignSource, Action: action,

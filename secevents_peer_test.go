@@ -207,3 +207,64 @@ func TestSecurityEventsUDPLearnedPeerAccepted(t *testing.T) {
 		t.Fatalf("the allowed peer got no link status: %v", err)
 	}
 }
+
+// Replies follow a master to a new source port, but every new sender goes
+// through the allowlist first, and events name whichever peer is current.
+func TestSecurityEventsUDPEverySenderIsChecked(t *testing.T) {
+	log := newEventLog()
+	pol := log.policy()
+	pol.AllowedPeers = []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}
+	pol.RejectUnlisted = true
+	addr := runOutstationOn(t, outstation.Config{LocalAddr: 10, RemoteAddr: 1, Security: pol},
+		channel.UDPChannel(channel.UDPConfig{LocalAddr: "127.0.0.1:0"}))
+	to, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := linkFrame(t, fromMaster(link.FuncRequestLinkStatus), 10, 1, nil)
+	dial := func(ip string) *net.UDPConn {
+		t.Helper()
+		c, err := net.DialUDP("udp", &net.UDPAddr{IP: net.ParseIP(ip)}, to)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		return c
+	}
+	answered := func(c *net.UDPConn, wait time.Duration) bool {
+		t.Helper()
+		if _, err := c.Write(status); err != nil {
+			t.Fatal(err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(wait))
+		_, err := c.Read(make([]byte, 64))
+		return err == nil
+	}
+
+	first, intruder := dial("127.0.0.1"), dial("127.0.0.2")
+	if !answered(first, 2*time.Second) {
+		t.Fatal("the allowed peer got no link status")
+	}
+	if answered(intruder, 300*time.Millisecond) {
+		t.Fatal("an unlisted sender was answered once a peer was known")
+	}
+	if e := log.wait(t, secevent.KindConnUnexpected); e.Action != secevent.Rejected || e.Peer.RemoteAddr.String() != intruder.LocalAddr().String() {
+		t.Fatalf("event = %+v", e)
+	}
+	if !answered(first, 2*time.Second) {
+		t.Fatal("the refused sender took the replies away")
+	}
+	var last *net.UDPConn
+	for i := range 2 {
+		last = dial("127.0.0.1")
+		if !answered(last, 2*time.Second) {
+			t.Fatalf("new source port %d got no answer", i+1)
+		}
+	}
+	if _, err := last.Write(linkFrame(t, fromMaster(link.FuncRequestLinkStatus), 99, 1, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if e := log.wait(t, secevent.KindLinkForeignDest); e.Peer.RemoteAddr.String() != last.LocalAddr().String() {
+		t.Errorf("the event names %v, want the current peer %v", e.Peer.RemoteAddr, last.LocalAddr())
+	}
+}

@@ -96,9 +96,20 @@ func (h *Hub) Connected(conn io.ReadWriteCloser, opened secevent.Kind) bool {
 		return false
 	}
 	if c, ok := conn.(peerChecker); ok && !peer.RemoteAddr.IsValid() {
-		// A UDP outstation learns its master from the first datagram, after
-		// this. Check that peer when it arrives, before it is served.
-		c.SetPeerCheck(func(ap netip.AddrPort) bool { return h.admitLearned(em, peer, ap) })
+		// A UDP outstation learns its master from the datagrams it gets, after
+		// this, and may learn another later. Check each one when it arrives,
+		// before it is served. The check runs on the connection's reading
+		// goroutine alone, so named needs no lock.
+		named := em
+		c.SetPeerCheck(func(ap netip.AddrPort) bool {
+			known, ok := h.admitLearned(em, peer, ap)
+			// Later events on this connection name the peer; unless it has
+			// already ended.
+			if ok && h.cur.CompareAndSwap(named, known) {
+				named = known
+			}
+			return ok
+		})
 	}
 	if h.policy.MACRecheckInterval > 0 && peersOwnMAC(res.Source) {
 		h.stopRecheck = make(chan struct{})

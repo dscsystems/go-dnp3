@@ -823,13 +823,18 @@ minutes at a time, and a read returning empty is not an error.
 ```go
 type UDPConfig struct {
     LocalAddr  string // empty binds an ephemeral port on all interfaces — what a master wants
-    RemoteAddr string // empty replies to whoever writes first — what an outstation wants
+    RemoteAddr string // empty replies to whoever wrote last — what an outstation wants
     PinPeer    bool   // drop datagrams from anyone but RemoteAddr, or whoever wrote first
 }
 
 Without `PinPeer`, a datagram socket takes requests from any host that can
-reach the port, while its replies keep going to the first peer. Anyone could
-then operate the outstation without ever seeing an answer.
+reach the port. With `RemoteAddr` set, replies still go there, so such a host
+operates the outstation without seeing an answer. With it empty, replies and
+unsolicited responses go to whoever wrote last, so a master that comes back on
+a new source port is answered. Each new sender is first put to the session's
+security policy: use `AllowedPeers` with `RejectUnlisted` to say who may be
+one, or `PinPeer` to keep the first. The channel has one peer at a time;
+masters whose requests overlap need a channel each.
 ```
 
 ---
