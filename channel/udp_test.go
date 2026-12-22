@@ -3,6 +3,7 @@ package channel
 import (
 	"io"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 )
@@ -202,5 +203,144 @@ func TestUDPMessageFramesShareADatagram(t *testing.T) {
 	n, err = raw.Read(buf)
 	if err != nil || string(buf[:n]) != "dd" {
 		t.Fatalf("second datagram = %q, %v; want the write outside the message alone", buf[:n], err)
+	}
+}
+
+// An outstation without a configured peer answers each request to the
+// endpoint it came from, not to whichever master it heard first.
+func TestUDPRepliesToTheLatestSender(t *testing.T) {
+	server := UDPChannel(UDPConfig{LocalAddr: "127.0.0.1:0"})
+	t.Cleanup(func() { _ = server.Close() })
+	sc, err := server.Connect(t.Context())
+	if err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	addr := ServerAddr(server).String()
+
+	exchange := func(name string) {
+		t.Helper()
+		client := UDPChannel(UDPConfig{LocalAddr: "127.0.0.1:0", RemoteAddr: addr})
+		t.Cleanup(func() { _ = client.Close() })
+		cc, err := client.Connect(t.Context())
+		if err != nil {
+			t.Fatalf("%s: bind: %v", name, err)
+		}
+		if _, err := cc.Write([]byte{0x05, 0x64}); err != nil {
+			t.Fatalf("%s: write: %v", name, err)
+		}
+		buf := make([]byte, 64)
+		setDeadline(t, sc, 3*time.Second)
+		if _, err := sc.Read(buf); err != nil {
+			t.Fatalf("%s: server read: %v", name, err)
+		}
+		if _, err := sc.Write([]byte(name)); err != nil {
+			t.Fatalf("%s: reply: %v", name, err)
+		}
+		setDeadline(t, cc, time.Second)
+		n, err := cc.Read(buf)
+		if err != nil {
+			t.Fatalf("%s: the reply did not come back to the sender: %v", name, err)
+		}
+		if string(buf[:n]) != name {
+			t.Fatalf("%s: got %q", name, buf[:n])
+		}
+	}
+
+	exchange("first")
+	exchange("second")
+}
+
+// A configured peer is not replaced by a datagram from somewhere else.
+func TestUDPConfiguredPeerIsKept(t *testing.T) {
+	peer, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = peer.Close() })
+
+	c := UDPChannel(UDPConfig{LocalAddr: "127.0.0.1:0", RemoteAddr: peer.LocalAddr().String()})
+	t.Cleanup(func() { _ = c.Close() })
+	conn, err := c.Connect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stranger, err := net.DialUDP("udp", nil, ServerAddr(c).(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stranger.Close() })
+	if _, err := stranger.Write([]byte{0x05, 0x64}); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 64)
+	setDeadline(t, conn, 3*time.Second)
+	if _, err := conn.Read(buf); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := conn.Write([]byte("hi")); err != nil {
+		t.Fatal(err)
+	}
+	_ = peer.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if n, _, err := peer.ReadFromUDP(buf); err != nil || string(buf[:n]) != "hi" {
+		t.Fatalf("the configured peer did not get the reply: %q %v", buf[:n], err)
+	}
+}
+
+// A sender the session's check refuses is neither delivered nor made the
+// peer: replies keep going to the last one accepted. With PinPeer the first
+// sender stays the peer whatever the check would say.
+func TestUDPNewSenderIsCheckedBeforeItIsFollowed(t *testing.T) {
+	for _, pin := range []bool{false, true} {
+		t.Run(map[bool]string{false: "refused", true: "pinned"}[pin], func(t *testing.T) {
+			ch := UDPChannel(UDPConfig{LocalAddr: "127.0.0.1:0", PinPeer: pin})
+			t.Cleanup(func() { _ = ch.Close() })
+			conn, err := ch.Connect(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			local := ServerAddr(ch).(*net.UDPAddr)
+			var peers [2]*net.UDPConn
+			for i := range peers {
+				if peers[i], err = net.DialUDP("udp", nil, local); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = peers[i].Close() })
+			}
+			first := unmap(peers[0].LocalAddr().(*net.UDPAddr).AddrPort())
+			var checked []netip.AddrPort
+			conn.(*udpConn).SetPeerCheck(func(ap netip.AddrPort) bool {
+				checked = append(checked, ap)
+				return pin || ap == first
+			})
+
+			for _, m := range []struct {
+				from int
+				data string
+			}{{0, "one"}, {1, "intruder"}, {1, ""}, {0, "two"}} {
+				if _, err := peers[m.from].Write([]byte(m.data)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			setDeadline(t, conn, 3*time.Second)
+			buf := make([]byte, 64)
+			for _, want := range []string{"one", "two"} {
+				n, err := conn.Read(buf)
+				if err != nil || string(buf[:n]) != want {
+					t.Fatalf("read %q, %v; want %q", buf[:n], err, want)
+				}
+			}
+			if want := map[bool]int{false: 2, true: 1}[pin]; len(checked) != want {
+				t.Errorf("checked %v, want %d senders", checked, want)
+			}
+			if _, err := conn.Write([]byte("reply")); err != nil {
+				t.Fatal(err)
+			}
+			_ = peers[0].SetReadDeadline(time.Now().Add(3 * time.Second))
+			if n, err := peers[0].Read(buf); err != nil || string(buf[:n]) != "reply" {
+				t.Fatalf("the accepted peer got %q, %v", buf[:n], err)
+			}
+		})
 	}
 }

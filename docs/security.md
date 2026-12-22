@@ -168,9 +168,9 @@ policy that sets any of them takes effect even without a sink.
 
 | Setting | What it does |
 |---------|--------------|
-| `RejectUnlisted` (with `AllowedPeers`) | Closes connections from unlisted addresses at once, before TLS. On a UDP channel without a configured peer, the first sender is checked before it is learned: refused senders are dropped and the channel waits for another. |
+| `RejectUnlisted` (with `AllowedPeers`) | Closes connections from unlisted addresses at once, before TLS. On a UDP channel without a configured peer, each new sender is checked before it is served or answered: refused senders are dropped, and replies keep going to the last one accepted. |
 | `RejectOverRate` | Closes connections over `AcceptRate` / `GlobalAcceptRate`. |
-| `RejectBindingMismatch` (with `PeerBindings`) | Closes a connection whose MAC is not the pinned one. A UDP peer learned from its first datagram is checked the same way. |
+| `RejectBindingMismatch` (with `PeerBindings`) | Closes a connection whose MAC is not the pinned one. A UDP peer learned from its datagrams is checked the same way. |
 | `DisconnectOnMACChange` (with `MACRecheckInterval`) | Closes a connection whose peer's MAC changed while it was open. |
 | `RejectUnexpectedMaster` (with `AllowedMasters`) | Drops link frames from other master addresses before the link layer acts on them. |
 | `Functions` | Refuses application functions outright. See [Refusing functions](#refusing-functions). |
@@ -462,7 +462,7 @@ for example on a point-to-point link.
 | `conn.keepalive_failed` | Notice |  | M | A link status probe got no answer. |
 | `conn.dial_failed` | Notice |  | M | A client channel failed to connect. |
 | `conn.accept_error` | Critical | T0814 | O | Accept failed for a reason other than shutdown, such as running out of file descriptors. |
-| `conn.udp_foreign_source` | Warning | T0849 | O, M [udp] | A UDP datagram came from an address other than the peer's. Blocked when `UDPConfig.PinPeer` is set. |
+| `conn.udp_foreign_source` | Warning | T0849 | O, M [udp] | A UDP datagram came from an address other than the peer's. Blocked when `UDPConfig.PinPeer` is set. Without a configured or pinned peer, replies go to the new address from then on. |
 
 ### 10.2 TLS (`tls.*`)
 
