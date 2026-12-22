@@ -202,6 +202,18 @@ func newRangeScanTask(group, variation uint8, start, stop uint16) *task {
 	}
 }
 
+// newAllObjectsScanTask reads every object of one group and variation.
+func newAllObjectsScanTask(group, variation uint8) *task {
+	return &task{
+		name:     "scan-all",
+		funcCode: app.FuncRead,
+		priority: priorityPoll,
+		build: func(b *app.Builder) error {
+			return b.AddObject(app.ReadAllObjects(group, variation))
+		},
+	}
+}
+
 // newRestartTask asks the outstation to restart.
 //
 // delayMillis, when not nil, receives the delay the outstation announces in
