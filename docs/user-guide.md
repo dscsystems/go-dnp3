@@ -537,7 +537,9 @@ say so, not silently report that a breaker operated.
 
 **`Select` must not operate anything.** It answers whether the outstation would
 accept the command. The stack holds the reservation for `SelectTimeout` (five
-seconds by default) and calls `Operate` when the master follows through.
+seconds by default) and calls `Operate` when the master follows through. Only
+the master that selected may operate, and the reservation ends with the
+connection.
 
 **Command handlers run on the session goroutine.** Slow work there stalls the
 protocol — but returning success before the operation completes is a claim you
@@ -1109,7 +1111,8 @@ out := outstation.New(outstation.Config{
 so a master asking for `../../etc/passwd` — or for a symlink pointing there — is
 refused by the operating system rather than by string matching this library
 would have to get right. Serve the narrowest directory that does the job, and
-set `ReadOnly` unless the master genuinely needs to write.
+set `ReadOnly` unless the master genuinely needs to write. It writes in place,
+so a write that does not complete leaves the file partly written.
 
 For anything else — files synthesised on demand, a database behind a path, an
 allowlist — implement `FileHandler` yourself:
@@ -1123,6 +1126,11 @@ type FileHandler interface {
 	Delete(name string) dnp3.FileStatus
 }
 ```
+
+If the writer `OpenWrite` returns also has an `Abort() error` method
+(`FileAborter`), a write that does not complete calls it instead of `Close`.
+Buffer what arrives, install it in `Close` and discard it in `Abort`, and a
+failed upload leaves the old file as it was.
 
 Every method returns a status rather than an error, because the status is what
 goes on the wire: a master distinguishes a missing file from a denied one, and

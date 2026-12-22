@@ -15,6 +15,8 @@ The API is not stable yet: a minor version may change it. Pin a version.
 - Outstation: gapped point indexes (`DatabaseConfig.Indexes`), clock
   configuration (`Config.Clock`), `DatabaseConfig.FrozenEventsOnChange`, link
   status and broadcast observers, and reads of analog deadbands (group 34).
+- `outstation.FileAborter`, which a file writer implements to discard a write
+  that did not complete, and `channel.ErrNoPeer`.
 
 ### Changed
 
@@ -35,6 +37,15 @@ The API is not stable yet: a minor version may change it. Pin a version.
   millisecond was sent as "do not repeat".
 - Reads of deadbands and virtual terminals naming missing points now set
   `PARAMETER_ERROR`, or `OBJECT_UNKNOWN` where the device has none of the type.
+- So do freezes, class assignments and time-and-interval reads naming missing
+  points, and points assigned before any class.
+- `DEVICE_RESTART` is cleared only by writing zero to index 7 of g80v1; other
+  indication writes, and NaN, infinite or negative deadbands, are refused with
+  `PARAMETER_ERROR`.
+- A selection may be operated only by the master that made it, on the same
+  connection.
+- An aborted write leaves the files of the demo outstation and explorer as they
+  were.
 
 ### Fixed
 
@@ -46,6 +57,17 @@ The API is not stable yet: a minor version may change it. Pin a version.
   is unacknowledged.
 - Outstation: three freeze defects; GET_FILE_INFO answers with the requested
   name; large deadband responses are split across fragments.
+- Outstation: events sent but not confirmed are offered again after a
+  reconnect, not discarded by the next confirmation; queued octet string events
+  keep their value; unsolicited and authentication responses wait for a busy
+  link instead of dropping the connection; long attribute reads are split
+  across fragments; the idle probe goes to the master that was heard from.
+- Master: the startup sequence finishes over a confirmed link.
+- UDP: a closed connection stops reading the socket, and an outstation with no
+  peer yet no longer reconnects in a loop.
+- Attribute lists of 128 entries or more can be parsed.
+- `dnp3-master` records the values of octet strings, virtual terminals and
+  frozen analogs.
 
 ### Migrating
 

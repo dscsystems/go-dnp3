@@ -44,7 +44,7 @@ jobs:
           version: v2.13.2
 
   # The stack parses bytes from devices it does not control, so a short fuzz
-  # run gates every change and a long one runs nightly.
+  # run gates every change.
   fuzz:
     runs-on: ubuntu-latest
     steps:
