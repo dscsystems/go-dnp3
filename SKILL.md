@@ -80,9 +80,9 @@ _ = m.AddPeriodicScan(ctx, 5*time.Minute, dnp3.ClassAll) // integrity
 `Close`/`Stop` method** — context cancellation is the shutdown path.
 
 Request methods (`IntegrityPoll`, `ScanClasses`, `ScanRange`, `DirectOperate`,
-`SelectAndOperate`, `SyncTime`, `WriteDeadband`, `EnableUnsolicited`,
-`DisableUnsolicited`, `Restart`, `WriteTime`) are **safe from any goroutine** and
-block until answered or `ctx` is done.
+`SelectAndOperate`, `SyncTime`, `Freeze`, `AssignClass`, `WriteDeadband`,
+`EnableUnsolicited`, `DisableUnsolicited`, `Restart`, `WriteTime`) are **safe
+from any goroutine** and block until answered or `ctx` is done.
 
 ## Outstation template
 
@@ -379,11 +379,6 @@ unimplemented rather than writing a call that will not compile.
 
 - **No `Session.Close()`, `Stop()` or `Shutdown()`** on either role. Cancel the
   context passed to `Run`.
-- **No master-side `ASSIGN_CLASS`.** The outstation answers it; the master API
-  does not send it. Freezes (`FreezeCounters`, `FreezeAtTime`) and the
-  RECORD_CURRENT_TIME procedure (`SyncTimeRecorded`) do exist.
-  (`Database.FreezeCounters()` and `Database.AssignClass()` are outstation-local
-  calls, not protocol requests.)
 - **Datasets** (groups 85–88) are stored and read, but the library does not
   resolve prototype-dependent values: `Config.DatasetWrite` has to.
 - **Secure Authentication v5 is a symmetric subset, not a certified profile**

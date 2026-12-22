@@ -432,9 +432,9 @@ func (q *taskQueue) Pop() any {
 	return t
 }
 
-// newFreezeTask asks the outstation to freeze every counter now, clearing the
+// newFreezeTask asks the outstation to freeze points now, clearing the
 // running counters afterwards when clear is set.
-func newFreezeTask(clear bool) *task {
+func newFreezeTask(clear bool, points []PointSet) *task {
 	fc := app.FuncImmedFreeze
 	name := "freeze"
 	if clear {
@@ -445,14 +445,14 @@ func newFreezeTask(clear bool) *task {
 		funcCode: fc,
 		priority: priorityCommand,
 		build: func(b *app.Builder) error {
-			return b.AddObject(app.ReadAllObjects(20, 0))
+			return addPoints(b, points)
 		},
 	}
 }
 
-// newFreezeAtTimeTask asks the outstation to freeze every counter at a time,
+// newFreezeAtTimeTask asks the outstation to freeze points at a time,
 // and again every interval when that is non-zero.
-func newFreezeAtTimeTask(at time.Time, interval time.Duration) *task {
+func newFreezeAtTimeTask(at time.Time, interval time.Duration, points []PointSet) *task {
 	data := objects.AppendTime48(nil, dnp3.Now(at))
 	ms := uint32(interval / time.Millisecond)
 	data = append(data, byte(ms), byte(ms>>8), byte(ms>>16), byte(ms>>24))
@@ -469,7 +469,7 @@ func newFreezeAtTimeTask(at time.Time, interval time.Duration) *task {
 			}); err != nil {
 				return err
 			}
-			return b.AddObject(app.ReadAllObjects(20, 0))
+			return addPoints(b, points)
 		},
 	}
 }

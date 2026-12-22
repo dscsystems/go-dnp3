@@ -227,7 +227,7 @@ func (s *Session) runChecked(ctx context.Context, what string, t *task) error {
 // the running counters afterwards when clear is true. Read the frozen counters
 // (group 21) to collect the result.
 func (s *Session) FreezeCounters(ctx context.Context, clear bool) error {
-	return s.runChecked(ctx, "freeze", newFreezeTask(clear))
+	return s.Freeze(ctx, FreezeRequest{Clear: clear})
 }
 
 // FreezeCountersNoReply is [Session.FreezeCounters] with the no-response
@@ -235,23 +235,20 @@ func (s *Session) FreezeCounters(ctx context.Context, clear bool) error {
 // this returns as soon as the request is on the wire; it is meant above all
 // for broadcasts, which no outstation answers.
 func (s *Session) FreezeCountersNoReply(ctx context.Context, clear bool) error {
-	t := newFreezeTask(clear)
-	t.funcCode, t.name = app.FuncImmedFreezeNR, t.name+"-nr"
-	if clear {
-		t.funcCode = app.FuncFreezeClearNR
-	}
-	t.noResponse = true
-	return s.run(ctx, t)
+	return s.Freeze(ctx, FreezeRequest{Clear: clear, NoReply: true})
 }
 
 // FreezeAtTime asks the outstation to freeze every counter at a time, and
 // again every interval when that is non-zero. A time already past with no
 // interval is refused by the outstation with PARAMETER_ERROR.
+//
+// [Session.Freeze] also freezes analog inputs or chosen points, and can ask
+// for no response.
 func (s *Session) FreezeAtTime(ctx context.Context, at time.Time, interval time.Duration) error {
 	if interval < 0 || interval/time.Millisecond > math.MaxUint32 {
 		return fmt.Errorf("master: %w: freeze interval %v", dnp3.ErrBadConfig, interval)
 	}
-	return s.runChecked(ctx, "freeze at time", newFreezeAtTimeTask(at, interval))
+	return s.runChecked(ctx, "freeze at time", newFreezeAtTimeTask(at, interval, []PointSet{AllPoints(20)}))
 }
 
 // WriteDeadband sets the analog deadbands of one or more points.
