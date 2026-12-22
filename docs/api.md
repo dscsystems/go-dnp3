@@ -674,6 +674,13 @@ var ErrClosed = errors.New("channel: closed")
 
 Returned once the channel is shut down and will produce no more connections.
 
+```go
+var ErrNoPeer = errors.New("channel: no UDP peer known yet")
+```
+
+Returned by a write on a UDP channel that has no `RemoteAddr` and has not yet
+heard from anyone. An outstation treats it as a lost datagram.
+
 ## Constructors
 
 ```go
@@ -1988,7 +1995,17 @@ type FileHandler interface {
     OpenWrite(name string, mode dnp3.FileMode, size uint32) (io.WriteCloser, dnp3.FileStatus)
     Delete(name string) dnp3.FileStatus
 }
+
+// Optional, on the writer OpenWrite returns.
+type FileAborter interface {
+    Abort() error
+}
 ```
+
+A write that ends without completing — aborted by the master, closed short,
+timed out or cut off with the connection — calls `Abort` instead of `Close`
+when the writer has one, so that it can discard what arrived. Without it
+`Close` is called either way.
 
 ```go
 type FileAuthenticator func(user, password string) bool
@@ -2021,7 +2038,9 @@ type DirFileHandler struct { ReadOnly bool }
 `DirFileHandler` serves one directory and nothing above it. It is built on
 `os.Root`, so a master asking for `../../etc/passwd` — or for a symlink pointing
 there — is refused by the operating system rather than by string matching this
-package would have to get right.
+package would have to get right. It writes files in place: a file being
+replaced is truncated when it is opened, so a write that does not complete
+leaves it partly written.
 
 An outstation serves **one transfer at a time**; a second open is answered with
 `TOO_MANY_OPEN`. Blocks must arrive in order, because the handler's reader and

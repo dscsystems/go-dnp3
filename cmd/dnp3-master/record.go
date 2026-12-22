@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/dscsystems/go-dnp3"
 	"github.com/dscsystems/go-dnp3/master"
@@ -169,8 +171,22 @@ func describeUpdate(u master.Update) (string, dnp3.Flags, dnp3.Timestamp) {
 		return boolText(u.BinaryOutput.Value), u.BinaryOutput.Flags, u.BinaryOutput.Time
 	case dnp3.TypeAnalogOutputStatus:
 		return formatFloat(u.AnalogOutput.Value), u.AnalogOutput.Flags, u.AnalogOutput.Time
+	case dnp3.TypeFrozenAnalog:
+		return formatFloat(u.FrozenAnalog.Value), u.FrozenAnalog.Flags, u.FrozenAnalog.Time
+	case dnp3.TypeOctetString, dnp3.TypeVirtualTerminal:
+		return octetText(u.OctetString), 0, dnp3.Timestamp{}
 	}
 	return "", 0, dnp3.Timestamp{}
+}
+
+// octetText renders an octet string as text when it is text, and otherwise as
+// hexadecimal.
+func octetText(v dnp3.OctetString) string {
+	s := string(v)
+	if utf8.ValidString(s) && !strings.ContainsFunc(s, func(r rune) bool { return !unicode.IsPrint(r) }) {
+		return s
+	}
+	return fmt.Sprintf("0x%x", []byte(v))
 }
 
 func boolText(v bool) string {

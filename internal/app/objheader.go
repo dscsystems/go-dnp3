@@ -201,6 +201,10 @@ func objectDataLen(sizer ObjectSizer, h ObjectHeader, buf []byte, carriesData bo
 	return checkFits(total, buf)
 }
 
+// extAttributeList is the attribute data type of a list too long for a
+// one-octet length.
+const extAttributeList = 255
+
 // walkAttributes advances over count device attributes, each of which is a
 // one-octet data type, a one-octet length, and that many octets of value.
 func walkAttributes(count uint32, buf []byte) (int, error) {
@@ -211,6 +215,10 @@ func walkAttributes(count uint32, buf []byte) (int, error) {
 			return 0, ErrTruncated
 		}
 		size := int(buf[off+1])
+		// An extended attribute list counts the octets past 256.
+		if buf[off] == extAttributeList {
+			size += 256
+		}
 		if off+header+size > len(buf) {
 			return 0, ErrTruncated
 		}

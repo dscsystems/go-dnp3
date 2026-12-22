@@ -194,6 +194,14 @@ func (s *Session) checkStaticRead(pt dnp3.PointType, h app.ObjectHeader) {
 	}
 }
 
+// checkNamedPoints is checkStaticRead for a request that acts on points: all
+// objects names whatever there is, which may be nothing.
+func (s *Session) checkNamedPoints(pt dnp3.PointType, h app.ObjectHeader) {
+	if h.Range.Spec != app.RangeAllObjects {
+		s.checkStaticRead(pt, h)
+	}
+}
+
 // namesMissing reports whether a request header names a point the database
 // does not have. All objects names only the points there are, and a count
 // without an index prefix names none in particular.

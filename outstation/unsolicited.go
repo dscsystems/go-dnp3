@@ -1,9 +1,11 @@
 package outstation
 
 import (
+	"errors"
 	"io"
 	"time"
 
+	"github.com/dscsystems/go-dnp3/channel"
 	"github.com/dscsystems/go-dnp3/internal/app"
 	"github.com/dscsystems/go-dnp3/objects"
 )
@@ -111,6 +113,11 @@ func (s *Session) pollUnsolicited(w io.Writer, now time.Time) error {
 	// The two would be awaiting confirmations at once, and the events a
 	// confirmation of one released could be the other's.
 	if len(s.pendingBodies) > 0 {
+		return nil
+	}
+	// Nor while the link layer is still sending the last fragment, which with
+	// confirmed frames takes until the master has acknowledged them all.
+	if s.stack.Busy() {
 		return nil
 	}
 
@@ -244,7 +251,7 @@ func (s *Session) onUnsolicitedTimeout(w io.Writer, now time.Time) error {
 // DEVICE_RESTART the master has just cleared would tell it the outstation had
 // restarted again.
 func (s *Session) retryUnsolicited(w io.Writer, now time.Time) error {
-	if err := s.stack.Send(w, s.unsolicitedFragment(s.unsol.lastBody)); err != nil {
+	if err := s.transmitUnsolicited(w, s.unsol.lastBody); err != nil {
 		// The events stay selected; the retry path keeps hold of them until
 		// the transmission is either confirmed or given up on.
 		return err
@@ -288,7 +295,7 @@ func (s *Session) sendUnsolicited(w io.Writer, events []Event, now time.Time, nu
 	// number it already had, because that is the only thing a master's
 	// duplicate detection matches on.
 	s.unsol.seq = (s.unsol.seq + 1) % app.SeqModulus
-	if err := s.stack.Send(w, s.unsolicitedFragment(body)); err != nil {
+	if err := s.transmitUnsolicited(w, body); err != nil {
 		// The events are still selected; the retry path requeues them.
 		return err
 	}
@@ -306,6 +313,22 @@ func (s *Session) sendUnsolicited(w io.Writer, events []Event, now time.Time, nu
 	s.log.Debug("unsolicited response sent",
 		"seq", s.unsol.seq, "events", len(events), "null", null)
 	return nil
+}
+
+// transmitUnsolicited puts an unsolicited response carrying body on the wire.
+func (s *Session) transmitUnsolicited(w io.Writer, body []byte) error {
+	err := s.stack.Send(w, s.unsolicitedFragment(body))
+	// A UDP outstation with no configured master has nowhere to send until one
+	// has been heard from. That is a datagram lost, not a connection: it goes
+	// unconfirmed and is retried.
+	if errors.Is(err, channel.ErrNoPeer) {
+		s.log.Debug("unsolicited response not sent", "err", err)
+		err = nil
+	}
+	if s.stack.Pending() {
+		s.linkDeadline = time.Now().Add(s.cfg.LinkTimeout)
+	}
+	return err
 }
 
 // unsolicitedFragment is an unsolicited response carrying body, under the

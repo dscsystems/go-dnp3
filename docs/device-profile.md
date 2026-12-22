@@ -31,7 +31,7 @@ Updated for frozen analogs, extended services, and symmetric authentication.
 | TCP client | Yes |
 | TCP server | Yes, one session per channel |
 | TLS | Yes, mutual authentication required, TLS 1.2 floor |
-| UDP | Yes, one link frame per datagram |
+| UDP | Yes, the link frames of one message in one datagram |
 | Serial | Yes, via `go.bug.st/serial` |
 | Link addresses | Full 16-bit range |
 | Broadcast addresses | Received and executed; never answered |
@@ -84,7 +84,7 @@ Default maximum receive fragment: 2048 octets, configurable.
 | 27 | DELETE_FILE | Yes | Yes |
 | 28 | GET_FILE_INFO | Yes | Yes |
 | 29 | AUTHENTICATE_FILE | Yes; automatic with `FileCredentials` | `Files.Authenticate` handler; session-scoped keys |
-| 30 | ABORT_FILE | — | Yes |
+| 30 | ABORT_FILE | Yes, sent when a write fails or is cancelled | Yes |
 | 31 | ACTIVATE_CONFIG | Yes | `Config.ActivateConfig` handler; g91v1 results |
 | 32/33 | Authentication | Symmetric key exchange and challenge replies | Symmetric key exchange, challenge verification and authentication errors |
 | 129 | RESPONSE | Receives | Sends |
@@ -104,7 +104,8 @@ requested twice.
 Of note:
 
 - `DEVICE_RESTART` is asserted on start and after a restart, and cleared only
-  by a master writing g80v1 index 7.
+  by a master writing zero to g80v1 index 7. Any other indication write is
+  refused with `PARAMETER_ERROR`.
 - `EVENT_BUFFER_OVERFLOW` is latched when events are dropped, which is the only
   way a master learns its sequence-of-events record has a hole in it.
 - `NEED_TIME` is asserted until a master writes the clock (or not at the start,
@@ -158,9 +159,6 @@ Sizes and field layouts for all of these are generated from
 | 90, 91 | 1 | Yes | Yes | Application identifiers and activation results |
 | 120 | 1–7, 9 framing | Yes | Yes | Symmetric SAv5 subset described below |
 | 121, 122 | g121v1; g122v1/v2 | Yes | Yes | Security statistic reads and threshold events |
-
-"Sizes only" means the framing layer can walk past the objects without
-misparsing the rest of the fragment, but no codec turns them into values.
 
 ---
 

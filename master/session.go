@@ -155,6 +155,11 @@ type Session struct {
 	sched    scheduler
 	inflight *task
 
+	// held is the next step of a chain, and heldConfirms the application
+	// confirmations, waiting for the link layer to finish its last fragment.
+	held         *task
+	heldConfirms [][]byte
+
 	// fileSeq issues file transfer request identifiers. It is atomic because
 	// the file methods run on their caller's goroutine, not the session's.
 	fileSeq atomic.Uint32
@@ -533,7 +538,21 @@ func resetTimer(t *time.Timer, d time.Duration) {
 // may still be waiting for the acknowledgement of the last fragment, such as
 // the application confirmation of the previous response; the task waits too.
 func (s *Session) runDueTask(w io.Writer) {
+	// Confirmations held back go first, and go whatever else is outstanding.
+	for len(s.heldConfirms) > 0 && !s.stack.Busy() {
+		frag := s.heldConfirms[0]
+		s.heldConfirms = s.heldConfirms[1:]
+		if err := s.send(w, frag); err != nil {
+			s.log.Warn("confirm failed", "err", err)
+		}
+	}
 	if s.inflight != nil || s.stack.Busy() {
+		return
+	}
+	// Then the next step of a chain, ahead of everything queued.
+	if t := s.held; t != nil {
+		s.held = nil
+		s.sendTask(w, t)
 		return
 	}
 	t, ok := s.sched.peek()
@@ -556,6 +575,12 @@ func (s *Session) sendTask(w io.Writer, t *task) {
 	}
 	if s.cfg.SecureAuthentication != nil && t.funcCode != app.FuncAuthRequest && !s.securityReady() {
 		s.sendTask(w, s.newSessionKeysTask(t))
+		return
+	}
+	// The next step of a chain can be ready before a confirmed link has had
+	// the confirmation of the previous response acknowledged.
+	if s.stack.Busy() {
+		s.held = t
 		return
 	}
 	// Authentication exchanges do not consume the application's sequence
@@ -669,6 +694,11 @@ func (s *Session) completeTask(t *task, err error) {
 
 // failInflight abandons the in-flight task when the connection drops.
 func (s *Session) failInflight(err error) {
+	s.heldConfirms = nil
+	if t := s.held; t != nil {
+		s.held = nil
+		s.completeTask(t, err)
+	}
 	if s.inflight == nil {
 		return
 	}
@@ -966,6 +996,10 @@ func (s *Session) sendConfirm(w io.Writer, seq uint8, unsolicited bool) {
 		Control: app.Control{Fir: true, Fin: true, Uns: unsolicited, Seq: seq},
 		Func:    app.FuncConfirm,
 	})
+	if s.stack.Busy() {
+		s.heldConfirms = append(s.heldConfirms, frag)
+		return
+	}
 	if err := s.send(w, frag); err != nil {
 		s.log.Warn("confirm failed", "err", err, "seq", seq)
 	}

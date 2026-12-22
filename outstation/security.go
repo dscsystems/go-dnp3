@@ -128,6 +128,12 @@ func (s *Session) sendAuthentication(w io.Writer, r stack.Received, seq uint8, h
 		return nil, app.ErrFragmentTooLarge
 	}
 	s.countSecurity(5)
+	// Dropped, as if lost, while the link layer is still sending: the master
+	// asks again, where an error would end the connection.
+	if s.stack.Busy() {
+		s.log.Debug("authentication response dropped: the link is busy")
+		return data, nil
+	}
 	err := s.stack.SendTo(w, r.Source, data)
 	return data, err
 }

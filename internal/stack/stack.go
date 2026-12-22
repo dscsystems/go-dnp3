@@ -524,10 +524,19 @@ func (s *Stack) write(w io.Writer, buf *[]byte, f link.Frame) error {
 // nothing to report. Asking for link status is how a session finds out before
 // the next poll is due.
 func (s *Stack) SendLinkStatusRequest(w io.Writer) error {
+	return s.SendLinkStatusRequestTo(w, s.cfg.RemoteAddr)
+}
+
+// SendLinkStatusRequestTo is [Stack.SendLinkStatusRequest] to a station other
+// than the configured one.
+func (s *Stack) SendLinkStatusRequestTo(w io.Writer, dest uint16) error {
 	if s.awaiting {
 		return nil // a confirmed frame is genuinely in flight; do not interleave
 	}
+	saved := s.pri.RemoteAddr
+	s.pri.RemoteAddr = dest
 	f, action, err := s.pri.RequestLinkStatus()
+	s.pri.RemoteAddr = saved
 	if err != nil {
 		return err
 	}
@@ -535,6 +544,11 @@ func (s *Stack) SendLinkStatusRequest(w io.Writer) error {
 		return nil
 	}
 	s.awaiting = true
+	// The reply has to come from the station probed. A fragment held back by
+	// flow control keeps its own destination.
+	if !s.seg.Pending() {
+		s.dest = dest
+	}
 	return s.write(w, &s.txFrame, f)
 }
 

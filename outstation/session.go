@@ -365,10 +365,12 @@ type Session struct {
 	syncedAt     time.Time
 
 	// unsolClasses is the mask of classes the master has enabled for
-	// unsolicited reporting. Unsolicited transmission itself is not
-	// implemented yet; the flag is tracked so the enable and disable requests
-	// are answered truthfully rather than silently ignored.
+	// unsolicited reporting.
 	unsolClasses dnp3.Class
+
+	// peer is the link address of the master last heard from on this
+	// connection, which is where the idle keep-alive probe goes.
+	peer uint16
 
 	// pendingConfirm is the sequence number of a response awaiting an
 	// application confirmation, and confirmDeadline when it expires.
@@ -394,6 +396,17 @@ type Session struct {
 	// response, reusing the sequence number precisely so the outstation can
 	// recognise the repeat; answering it from here rather than running it
 	// again is what keeps one operator action from operating a point twice.
+	lastReqValid   bool
+	lastReqSource  uint16
+	lastReqSeq     uint8
+	lastReqFrag    []byte
+	lastRespBodies [][]byte
+	lastRespEvents bool
+	// lastRespErrors is the request error indications that response carried.
+	// They are cleared once reported, so a replay has to put them back: the
+	// repeat is owed the same answer, refusal and all.
+	lastRespErrors app.IIN
+
 	// freezes are the FREEZE_AT_TIME schedules waiting for their moment.
 	freezes []freezeSchedule
 
@@ -406,17 +419,6 @@ type Session struct {
 	// expected to finish, so a second request for it while it is still under
 	// way is answered ALREADY_EXECUTING instead of being carried out twice.
 	restartUntil time.Time
-
-	lastReqValid   bool
-	lastReqSource  uint16
-	lastReqSeq     uint8
-	lastReqFrag    []byte
-	lastRespBodies [][]byte
-	lastRespEvents bool
-	// lastRespErrors is the request error indications that response carried.
-	// They are cleared once reported, so a replay has to put them back: the
-	// repeat is owed the same answer, refusal and all.
-	lastRespErrors app.IIN
 
 	// sel is the live select-before-operate reservation, and cmds executes
 	// the controls themselves.
@@ -588,7 +590,20 @@ func (s *Session) applyRestart() {
 	}
 	s.iin = s.iin.Set(app.IINDeviceRestart)
 	s.resetClock()
+	s.forgetExchange()
+}
+
+// forgetExchange drops what was in progress with a master that will not now
+// finish it: a response awaiting confirmation, a selection awaiting its
+// operate and the unsolicited state. Events selected for a response go back
+// in the queue, or the next confirmation would discard them unsent.
+func (s *Session) forgetExchange() {
+	s.awaitingConfirm = false
+	s.pendingBodies = nil
+	s.pendingIndex = 0
+	s.sel.clear()
 	s.unsol.reset()
+	s.db.events.Unselect()
 }
 
 // Database returns the point database. Prefer [Session.Update] for
@@ -737,16 +752,18 @@ func (s *Session) serve(ctx context.Context, conn io.ReadWriteCloser) ending {
 	idle := idleState{lastFrame: time.Now()}
 
 	s.connected = true
+	s.peer = s.cfg.RemoteAddr
 	// Cached application replies belong to this connection, including file
 	// authentication keys and requests with device side effects.
 	s.lastReqValid = false
 	s.deferredRead = nil
-	s.unsol.reset()
+	s.forgetExchange()
 	s.applyRestart()
 	s.setServing(true)
 	defer func() {
 		s.setServing(false)
 		s.connected = false
+		s.forgetExchange()
 		// A transfer belongs to the connection it started on: the master that
 		// opened it cannot come back to the same handle, and holding the file
 		// open would deny the next one.
@@ -923,7 +940,7 @@ func (s *Session) checkIdle(w io.Writer, st *idleState, now time.Time) (ending, 
 			return ending{}, false
 		}
 		st.probedAt = now
-		if err := s.stack.SendLinkStatusRequest(w); err != nil {
+		if err := s.stack.SendLinkStatusRequestTo(w, s.peer); err != nil {
 			return ending{reason: "the keep-alive probe could not be sent", err: err}, true
 		}
 		s.linkDeadline = now.Add(s.cfg.LinkTimeout)
@@ -1581,10 +1598,7 @@ func (s *Session) onWrite(w io.Writer, r stack.Received, frag app.Fragment) erro
 		case h.Group == 112:
 			s.writeTerminals(h)
 		case h.Group == 80 && h.Variation == 1:
-			// A master clears DEVICE_RESTART by writing zero to index 7.
-			// This is the handshake that ends the restart sequence.
-			s.iin = s.iin.Clear(app.IINDeviceRestart)
-			s.log.Debug("device restart indication cleared by master")
+			s.writeIndications(h)
 
 		case h.Group == 50 && h.Variation == 3:
 			// The second half of the LAN time-synchronisation procedure.
@@ -1655,6 +1669,27 @@ func (s *Session) onWrite(w io.Writer, r stack.Received, frag app.Fragment) erro
 	return s.respond(w, r, frag.Header, nil)
 }
 
+// restartIndication is the index of DEVICE_RESTART in group 80.
+const restartIndication = 7
+
+// writeIndications applies a write of internal indications, packed one bit
+// each. The only write there is to make is a zero to DEVICE_RESTART, the
+// handshake that ends the restart sequence.
+func (s *Session) writeIndications(h app.ObjectHeader) {
+	if !h.Range.Spec.IsStartStop() {
+		s.iin = s.iin.Set(app.IINParameterError)
+		return
+	}
+	for i := range min(h.Range.Count, uint32(len(h.Data))*8) {
+		if h.Range.Start+i != restartIndication || h.Data[i/8]>>(i%8)&1 != 0 {
+			s.iin = s.iin.Set(app.IINParameterError)
+			continue
+		}
+		s.iin = s.iin.Clear(app.IINDeviceRestart)
+		s.log.Debug("device restart indication cleared by master")
+	}
+}
+
 // writeDeadbands applies a group 34 analog deadband write.
 //
 // A deadband is how a master tells an outstation how much a point must move
@@ -1701,6 +1736,13 @@ func (s *Session) writeDeadbands(h app.ObjectHeader) {
 			continue
 		}
 		index := uint16(wide)
+
+		// Nothing exceeds a deadband that is not a number or is infinite, so
+		// either would silence the point, and a negative one means nothing.
+		if math.IsNaN(float64(value)) || math.IsInf(float64(value), 0) || value < 0 {
+			s.iin = s.iin.Set(app.IINParameterError)
+			continue
+		}
 
 		_, cfg, exists := s.db.Analog(index)
 		if !exists {
@@ -1906,9 +1948,10 @@ func (s *Session) onUnsolicitedControl(w io.Writer, r stack.Received, frag app.F
 
 // onAssignClass moves point types between event classes.
 func (s *Session) onAssignClass(w io.Writer, r stack.Received, frag app.Fragment) error {
-	class := dnp3.ClassNone
+	class, named := dnp3.ClassNone, false
 	for _, h := range frag.Objects {
 		if h.Group == 60 {
+			named = true
 			switch h.Variation {
 			case 1:
 				class = dnp3.ClassNone // class 0 means "no events"
@@ -1922,6 +1965,11 @@ func (s *Session) onAssignClass(w io.Writer, r stack.Received, frag app.Fragment
 			s.iin = s.iin.Set(app.IINObjectUnknown)
 			continue
 		}
+		// Points named before any class have none to be assigned to.
+		if !named {
+			s.iin = s.iin.Set(app.IINParameterError)
+			continue
+		}
 		// Only the points the header names change class. Assigning the whole
 		// type regardless would move every other point too — a request to put
 		// two analogs in class 1 silently reclassifying all of them.
@@ -1930,6 +1978,8 @@ func (s *Session) onAssignClass(w io.Writer, r stack.Received, frag app.Fragment
 		}) {
 			// A count with no index prefix does not say which points.
 			s.iin = s.iin.Set(app.IINParameterError)
+		} else if pt != dnp3.TypeDataset {
+			s.checkNamedPoints(pt, h)
 		}
 	}
 	if r.Broadcast {
@@ -1966,6 +2016,8 @@ func (s *Session) onFreeze(frag app.Fragment, clear bool) {
 		if h.Group == 30 {
 			if !forEachPointRun(h, func(start, stop uint16) { s.db.freezeAnalogsRange(start, stop, at, clear) }) {
 				s.iin = s.iin.Set(app.IINParameterError)
+			} else {
+				s.checkNamedPoints(dnp3.TypeAnalog, h)
 			}
 			continue
 		}
@@ -1975,6 +2027,8 @@ func (s *Session) onFreeze(frag app.Fragment, clear bool) {
 		}
 		if !forEachPointRun(h, freeze) {
 			s.iin = s.iin.Set(app.IINParameterError)
+		} else {
+			s.checkNamedPoints(dnp3.TypeCounter, h)
 		}
 	}
 }

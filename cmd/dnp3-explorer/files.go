@@ -931,6 +931,9 @@ func (w *demoWriter) Write(p []byte) (int, error) {
 	return w.buf.Write(p)
 }
 
+// Abort discards what arrived.
+func (w *demoWriter) Abort() error { return nil }
+
 func (w *demoWriter) Close() error {
 	w.files.mu.Lock()
 	defer w.files.mu.Unlock()
