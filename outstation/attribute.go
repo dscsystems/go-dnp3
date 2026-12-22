@@ -164,7 +164,8 @@ func (s *Session) onAttributeRead(w io.Writer, r stack.Received, frag app.Fragme
 		return s.respond(w, r, frag.Header, nil)
 	}
 
-	var body []byte
+	// A set of long attributes runs past one fragment.
+	body := newResponseBuilder(s.cfg.MaxTxFragment, objects.Context{})
 	for _, a := range attrs {
 		value, err := objects.AppendAttribute(nil, a)
 		if err != nil {
@@ -176,7 +177,7 @@ func (s *Session) onAttributeRead(w io.Writer, r stack.Received, frag app.Fragme
 			continue
 		}
 
-		body = app.AppendObjectHeader(body, app.ObjectHeader{
+		body.add(app.ObjectHeader{
 			Group:     0,
 			Variation: a.Variation,
 			Qualifier: app.MakeQualifier(app.PrefixNone, app.RangeStartStop8),
@@ -189,7 +190,7 @@ func (s *Session) onAttributeRead(w io.Writer, r stack.Received, frag app.Fragme
 	}
 
 	s.bump(func(st *Stats) { st.AttributesRead++ })
-	return s.respond(w, r, frag.Header, body)
+	return s.sendFragments(w, r, frag.Header, body.done(), false)
 }
 
 // attributeHeader returns the group 0 header a request carries, if any.

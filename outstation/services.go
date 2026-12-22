@@ -108,7 +108,14 @@ func eachIndexedValue(h app.ObjectHeader, size int, fn func(uint32, []byte)) boo
 }
 
 func (s *Session) readTimeIntervals(b *responseBuilder, h app.ObjectHeader) {
+	if h.Range.Spec != app.RangeAllObjects && s.db.cfg.TimeAndInterval == 0 {
+		s.iin = s.iin.Set(app.IINObjectUnknown)
+		return
+	}
 	if !forEachPointRun(h, func(start, stop uint16) {
+		if h.Range.Spec != app.RangeAllObjects && int(stop) >= s.db.cfg.TimeAndInterval {
+			s.iin = s.iin.Set(app.IINParameterError)
+		}
 		for i := int(start); i <= int(stop) && i < s.db.cfg.TimeAndInterval; i++ {
 			v, _ := s.db.TimeAndInterval(uint16(i))
 			data := objects.AppendTime48(nil, v.Time)
