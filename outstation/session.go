@@ -172,6 +172,13 @@ func (c *Config) applyDefaults() {
 // timestamps as unsynchronized. Without either, one clock write at power-up is
 // trusted forever.
 type ClockConfig struct {
+	// Synchronized says the device's clock is set by something other than the
+	// master, such as GPS or NTP, and is right from the start. The outstation
+	// then does not assert NEED_TIME when it starts or restarts, and reports
+	// its timestamps as synchronized. SyncInterval still applies, counted from
+	// the start; leave it zero never to ask a master at all.
+	Synchronized bool
+
 	// SyncInterval is how long after the master sets the clock the outstation
 	// asserts NEED_TIME again. Zero never does.
 	SyncInterval time.Duration
@@ -218,6 +225,36 @@ type Application interface {
 type RestartSupport interface {
 	SupportsColdRestart() bool
 	SupportsWarmRestart() bool
+}
+
+// LinkStatusObserver is implemented by an Application that wants to know when
+// a master asks for the link status, which masters use as a keep-alive. The
+// request has been accepted and is answered whatever the Application does.
+//
+// It is called on the session goroutine, so it must not block, nor call
+// [Session.Update] and wait for the result.
+type LinkStatusObserver interface {
+	LinkStatusRequested(source uint16)
+}
+
+// BroadcastObserver is implemented by an Application that wants to know about
+// the requests that arrive by broadcast, which are never answered. It is called
+// for each well-formed one before it is acted on, including one the outstation
+// goes on to refuse, as it does every state-changing broadcast when secure
+// authentication is on.
+//
+// Like [LinkStatusObserver] it is called on the session goroutine.
+type BroadcastObserver interface {
+	BroadcastReceived(b Broadcast)
+}
+
+// Broadcast describes a broadcast request.
+type Broadcast struct {
+	// Source is the master's link address, and Dest the broadcast address it
+	// used: 0xFFFF, 0xFFFE or 0xFFFD.
+	Source, Dest uint16
+	// Function is the application function code, such as 2 for WRITE.
+	Function uint8
 }
 
 // NopApplication is an Application with sensible defaults, for embedding.
@@ -320,7 +357,7 @@ type Session struct {
 	// touched only from the session goroutine.
 	iin app.IIN
 
-	// synchronized tracks whether the master has set our clock, which decides
+	// synchronized tracks whether our clock has been set, which decides
 	// the quality stamped on the timestamps we report, and syncedAt is when it
 	// last did, by the host's monotonic clock: the application's clock is the
 	// one that was just set, and would measure the interval across the jump.
@@ -513,6 +550,7 @@ func New(cfg Config, appl Application, cmds CommandHandler) *Session {
 			s.iin = s.iin.Set(app.IINConfigCorrupt)
 		}
 	}
+	s.resetClock()
 	s.resetSecurity()
 	s.indications.Store(uint32(cfg.Indications & settableIndications))
 	return s
@@ -549,7 +587,7 @@ func (s *Session) applyRestart() {
 		return
 	}
 	s.iin = s.iin.Set(app.IINDeviceRestart)
-	s.synchronized = false
+	s.resetClock()
 	s.unsol.reset()
 }
 
@@ -638,6 +676,9 @@ func (s *Session) Run(ctx context.Context, ch channel.Channel) error {
 	}
 	s.sec.Start(s.cfg.Security, "outstation", ch)
 	s.sec.Observe(s.stack, true)
+	if o, ok := s.appl.(LinkStatusObserver); ok {
+		s.stack.OnLinkStatusRequest(o.LinkStatusRequested)
+	}
 	defer s.sec.Stop()
 
 	// Cancelling the context is how Run is asked to stop, and a closed channel
@@ -1044,6 +1085,12 @@ func (s *Session) handleAuthenticated(w io.Writer, r stack.Received, authenticat
 		}
 	}
 
+	if r.Broadcast {
+		if o, ok := s.appl.(BroadcastObserver); ok {
+			o.BroadcastReceived(Broadcast{Source: r.Source, Dest: r.Dest, Function: uint8(frag.Header.Func)})
+		}
+	}
+
 	if frag.Header.Func == app.FuncAuthRequest || frag.Header.Func == app.FuncAuthRequestNoAck {
 		if s.cfg.SecureAuthentication == nil {
 			s.emitApp(secevent.KindProtoSecureAuthUnsupported, r, &frag.Header, secevent.Rejected,
@@ -1424,7 +1471,7 @@ func (s *Session) onRead(w io.Writer, r stack.Received, frag app.Fragment) error
 				s.iin = s.iin.Set(app.IINObjectUnknown)
 				continue
 			}
-			if slices.Contains(staticTypes, pt) && typeCount(s.db.Counts(), pt) == 0 {
+			if slices.Contains(staticTypes, pt) && s.db.count(pt) == 0 {
 				// The events of a type the device has no points of: there
 				// can never be any, and an empty answer would say there are
 				// none just now.
@@ -1681,12 +1728,7 @@ func (s *Session) readDeadbands(b *responseBuilder, h app.ObjectHeader) {
 		s.iin = s.iin.Set(app.IINObjectUnknown)
 		return
 	}
-	n := s.db.Counts().Analog
-	if !forEachPointRun(h, func(start, stop uint16) {
-		if int(start) >= n {
-			return
-		}
-		stop = min(stop, uint16(n-1))
+	points := func(start, stop uint16) {
 		// A header per fragment's worth of points: one header cannot be split
 		// across fragments, and a few hundred deadbands outgrow one.
 		width := 4
@@ -1707,7 +1749,8 @@ func (s *Session) readDeadbands(b *responseBuilder, h app.ObjectHeader) {
 			}
 			b.add(rangeObjectHeader(objects.GV(34, variation), uint16(first), uint16(last), data))
 		}
-	}) {
+	}
+	if !forEachPointRun(h, func(start, stop uint16) { s.db.eachRun(dnp3.TypeAnalog, start, stop, points) }) {
 		s.iin = s.iin.Set(app.IINParameterError)
 	}
 }
@@ -1807,7 +1850,7 @@ func (s *Session) onRestart(w io.Writer, r stack.Received, frag app.Fragment) er
 			s.restartUntil = s.appl.Now().Add(d)
 		}
 		s.iin = s.iin.Set(app.IINDeviceRestart)
-		s.synchronized = false
+		s.resetClock()
 	}
 
 	ms := d.Milliseconds()
@@ -2138,6 +2181,13 @@ func (s *Session) finishResponse() error {
 	// OBJECT_UNKNOWN as its own request refused.
 	s.iin = s.iin.Clear(app.IINBroadcast | app.RequestErrorMask)
 	return nil
+}
+
+// resetClock puts the clock back to how the device starts: waiting for a master
+// to set it, or trusted already when the device keeps its own time.
+func (s *Session) resetClock() {
+	s.synchronized = s.cfg.Clock.Synchronized
+	s.syncedAt = time.Now()
 }
 
 // clockSet records that the master has just set the clock.

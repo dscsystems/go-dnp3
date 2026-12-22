@@ -1647,6 +1647,7 @@ ConfirmTimeout` while events are pending.
 
 ```go
 type ClockConfig struct {
+    Synchronized bool          // the device keeps its own time; no NEED_TIME at the start
     SyncInterval time.Duration // NEED_TIME again this long after each clock write; zero never
     Holdover     time.Duration // then this much longer before timestamps are unsynchronized
 }
@@ -1656,6 +1657,10 @@ A clock drifts from the moment it is set. With a `SyncInterval`, the outstation
 asserts NEED_TIME that long after each write, and if the master has not set the
 clock again within the `Holdover` after that, reports its time as
 unsynchronized: relative-time events are then measured from g51v2.
+
+Set `Synchronized` for a device whose clock comes from GPS or NTP. It then does
+not ask for the time when it starts or restarts, and its timestamps are reported
+as synchronized. A `SyncInterval` still applies, counted from the start.
 
 ## Database
 
@@ -1676,8 +1681,26 @@ type DatabaseConfig struct {
     OctetString        int
 
     DefaultClass dnp3.Class // applied to every point at construction
+
+    Indexes              map[dnp3.PointType][]uint16 // the points of a type whose indexes have gaps
+    FrozenEventsOnChange bool                        // a freeze raises events only for values it changed
 }
 ```
+
+A count gives the points from zero up. For a device whose indexes have gaps,
+list them instead; the type's count is then ignored:
+
+```go
+outstation.DatabaseConfig{
+    Binary:  8, // 0 to 7
+    Indexes: map[dnp3.PointType][]uint16{dnp3.TypeAnalog: {0, 1, 100, 2000}},
+}
+```
+
+A read of a range with gaps reports the points that exist and sets
+`PARAMETER_ERROR` for the rest, and a command for a missing output is refused.
+Storage is kept up to the highest index of each type. `TimeAndInterval` cannot
+be listed.
 
 Each count is the number of points of that type, indexed `0..n-1`.
 
@@ -1945,6 +1968,21 @@ An Application that implements `RestartSupport` can refuse either restart: the
 request is answered NO_FUNC_CODE_SUPPORT and nothing restarts. It is asked on
 every request, so support can change while the outstation runs. Without it,
 both are supported.
+
+```go
+type LinkStatusObserver interface { // optional, on the Application
+    LinkStatusRequested(source uint16)
+}
+
+type BroadcastObserver interface { // optional, on the Application
+    BroadcastReceived(b Broadcast) // Source, Dest, Function
+}
+```
+
+An Application that implements these is told of each link status request, which
+masters use as a keep-alive, and of each well-formed broadcast request before it
+is acted on, including one the outstation then refuses. Both are called on the
+session goroutine and must not block.
 
 ## CommandHandler
 

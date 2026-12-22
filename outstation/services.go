@@ -109,7 +109,7 @@ func eachIndexedValue(h app.ObjectHeader, size int, fn func(uint32, []byte)) boo
 
 func (s *Session) readTimeIntervals(b *responseBuilder, h app.ObjectHeader) {
 	if !forEachPointRun(h, func(start, stop uint16) {
-		for i := int(start); i <= int(stop) && i < s.db.Counts().TimeAndInterval; i++ {
+		for i := int(start); i <= int(stop) && i < s.db.cfg.TimeAndInterval; i++ {
 			v, _ := s.db.TimeAndInterval(uint16(i))
 			data := objects.AppendTime48(nil, v.Time)
 			data = binary.LittleEndian.AppendUint32(data, v.Interval)
@@ -153,7 +153,7 @@ func (s *Session) writeTerminals(h app.ObjectHeader) {
 		return
 	}
 	if !eachIndexedValue(h, int(h.Variation), func(index uint32, data []byte) {
-		if index >= uint32(s.db.Counts().VirtualTerminal) || !s.cfg.TerminalWrite(uint16(index), append([]byte(nil), data...)) {
+		if index > 0xFFFF || !s.db.has(dnp3.TypeVirtualTerminal, uint16(index)) || !s.cfg.TerminalWrite(uint16(index), append([]byte(nil), data...)) {
 			s.iin = s.iin.Set(app.IINParameterError)
 		}
 	}) {

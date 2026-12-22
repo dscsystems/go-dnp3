@@ -5,6 +5,7 @@ package outstation
 import (
 	"bytes"
 	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -56,6 +57,62 @@ type DatabaseConfig struct {
 	// Defaults applied to every point at construction. A caller changes
 	// individual points afterwards with [Database.Configure].
 	DefaultClass dnp3.Class
+
+	// Indexes names the points of a type one by one, for a device whose
+	// indexes have gaps. A type listed here has exactly these points, in
+	// whatever order they are given, and its count above is ignored; a type
+	// that is not has the points from zero up to its count.
+	//
+	// A read of a range with gaps in it reports the points that exist, and
+	// PARAMETER_ERROR for the ones that do not. Storage is kept up to the
+	// highest index of each type. TimeAndInterval cannot be listed.
+	Indexes map[dnp3.PointType][]uint16
+
+	// FrozenEventsOnChange has a freeze raise an event only for a point whose
+	// frozen value or flags it changed; a frozen analog must also move past
+	// its deadband. By default every frozen point raises one, since the event
+	// is also how a master learns when the freeze was made.
+	FrozenEventsOnChange bool
+}
+
+// resolved returns the configuration with the count of every type listed in
+// Indexes set to the number of points listed, and Indexes sorted, without
+// repeats, and independent of the caller's.
+func (c DatabaseConfig) resolved() DatabaseConfig {
+	if c.Indexes == nil {
+		return c
+	}
+	indexes := make(map[dnp3.PointType][]uint16, len(c.Indexes))
+	for pt, list := range c.Indexes {
+		list = slices.Clone(list)
+		slices.Sort(list)
+		list = slices.Compact(list)
+		indexes[pt] = list
+		switch pt {
+		case dnp3.TypeBinary:
+			c.Binary = len(list)
+		case dnp3.TypeDoubleBitBinary:
+			c.DoubleBitBinary = len(list)
+		case dnp3.TypeCounter:
+			c.Counter = len(list)
+		case dnp3.TypeFrozenCounter:
+			c.FrozenCounter = len(list)
+		case dnp3.TypeAnalog:
+			c.Analog = len(list)
+		case dnp3.TypeFrozenAnalog:
+			c.FrozenAnalog = len(list)
+		case dnp3.TypeVirtualTerminal:
+			c.VirtualTerminal = len(list)
+		case dnp3.TypeBinaryOutputStatus:
+			c.BinaryOutputStatus = len(list)
+		case dnp3.TypeAnalogOutputStatus:
+			c.AnalogOutputStatus = len(list)
+		case dnp3.TypeOctetString:
+			c.OctetString = len(list)
+		}
+	}
+	c.Indexes = indexes
+	return c
 }
 
 // point pairs a value with its configuration and the last value reported, so
@@ -65,6 +122,14 @@ type point[T any] struct {
 	cfg      PointConfig
 	reported float64
 	hasEvent bool
+	// absent marks a gap in a type whose indexes are sparse: storage with no
+	// point in it. It never changes once the database is built.
+	absent bool
+}
+
+// present reports whether there is a point at index i.
+func present[T any](pts []point[T], i int) bool {
+	return i >= 0 && i < len(pts) && !pts[i].absent
 }
 
 // Database holds an outstation's measurements.
@@ -87,6 +152,9 @@ type Database struct {
 	datasets       map[datasetKey][]byte
 	datasetClasses map[uint16]dnp3.Class
 	events         *EventBuffer
+
+	// cfg is the configuration the database was built from, resolved.
+	cfg DatabaseConfig
 
 	// mu guards reads taken outside the session goroutine, such as a
 	// diagnostic snapshot.
@@ -120,49 +188,103 @@ var defaultEventVariations = map[dnp3.PointType]uint8{
 
 // NewDatabase builds a database from a configuration.
 func NewDatabase(cfg DatabaseConfig, events *EventBuffer) *Database {
-	db := &Database{events: events}
+	cfg = cfg.resolved()
+	db := &Database{events: events, cfg: cfg}
 
-	db.binary = makePoints[dnp3.Binary](cfg.Binary, dnp3.TypeBinary, cfg.DefaultClass)
-	db.doubleBit = makePoints[dnp3.DoubleBitBinary](cfg.DoubleBitBinary, dnp3.TypeDoubleBitBinary, cfg.DefaultClass)
-	db.counter = makePoints[dnp3.Counter](cfg.Counter, dnp3.TypeCounter, cfg.DefaultClass)
-	db.frozen = makePoints[dnp3.FrozenCounter](cfg.FrozenCounter, dnp3.TypeFrozenCounter, cfg.DefaultClass)
-	db.frozenAnalog = makePoints[dnp3.Analog](cfg.FrozenAnalog, dnp3.TypeFrozenAnalog, cfg.DefaultClass)
+	db.binary = makePoints[dnp3.Binary](cfg, dnp3.TypeBinary)
+	db.doubleBit = makePoints[dnp3.DoubleBitBinary](cfg, dnp3.TypeDoubleBitBinary)
+	db.counter = makePoints[dnp3.Counter](cfg, dnp3.TypeCounter)
+	db.frozen = makePoints[dnp3.FrozenCounter](cfg, dnp3.TypeFrozenCounter)
+	db.frozenAnalog = makePoints[dnp3.Analog](cfg, dnp3.TypeFrozenAnalog)
 	db.timeAndInterval = make([]dnp3.TimeAndInterval, cfg.TimeAndInterval)
-	db.terminal = makePoints[dnp3.OctetString](cfg.VirtualTerminal, dnp3.TypeVirtualTerminal, cfg.DefaultClass)
-	db.analog = makePoints[dnp3.Analog](cfg.Analog, dnp3.TypeAnalog, cfg.DefaultClass)
-	db.binaryOut = makePoints[dnp3.BinaryOutputStatus](cfg.BinaryOutputStatus, dnp3.TypeBinaryOutputStatus, cfg.DefaultClass)
-	db.analogOut = makePoints[dnp3.AnalogOutputStatus](cfg.AnalogOutputStatus, dnp3.TypeAnalogOutputStatus, cfg.DefaultClass)
-	db.octet = makePoints[dnp3.OctetString](cfg.OctetString, dnp3.TypeOctetString, cfg.DefaultClass)
+	db.terminal = makePoints[dnp3.OctetString](cfg, dnp3.TypeVirtualTerminal)
+	db.analog = makePoints[dnp3.Analog](cfg, dnp3.TypeAnalog)
+	db.binaryOut = makePoints[dnp3.BinaryOutputStatus](cfg, dnp3.TypeBinaryOutputStatus)
+	db.analogOut = makePoints[dnp3.AnalogOutputStatus](cfg, dnp3.TypeAnalogOutputStatus)
+	db.octet = makePoints[dnp3.OctetString](cfg, dnp3.TypeOctetString)
 
 	return db
 }
 
-func makePoints[T any](n int, pt dnp3.PointType, class dnp3.Class) []point[T] {
+func makePoints[T any](cfg DatabaseConfig, pt dnp3.PointType) []point[T] {
+	n := typeCount(cfg, pt)
+	list, sparse := cfg.Indexes[pt]
+	if sparse && len(list) > 0 {
+		n = int(list[len(list)-1]) + 1 // sorted, so the last is the highest
+	}
 	pts := make([]point[T], n)
 	for i := range pts {
+		pts[i].absent = sparse
 		pts[i].cfg = PointConfig{
-			Class:           class,
+			Class:           cfg.DefaultClass,
 			StaticVariation: defaultStaticVariations[pt],
 			EventVariation:  defaultEventVariations[pt],
 		}
 	}
+	for _, i := range list {
+		pts[i].absent = false
+	}
 	return pts
 }
 
-// Counts returns how many points of each type the database holds.
+// Counts returns how many points of each type the database holds. For the
+// types whose indexes were listed, Indexes says which they are, in order.
 func (db *Database) Counts() DatabaseConfig {
+	c := db.cfg.resolved() // a copy, so the caller cannot change ours
 	return DatabaseConfig{
-		Binary:             len(db.binary),
-		DoubleBitBinary:    len(db.doubleBit),
-		Counter:            len(db.counter),
-		FrozenCounter:      len(db.frozen),
-		Analog:             len(db.analog),
-		FrozenAnalog:       len(db.frozenAnalog),
-		TimeAndInterval:    len(db.timeAndInterval),
-		VirtualTerminal:    len(db.terminal),
-		BinaryOutputStatus: len(db.binaryOut),
-		AnalogOutputStatus: len(db.analogOut),
-		OctetString:        len(db.octet),
+		Binary:             c.Binary,
+		DoubleBitBinary:    c.DoubleBitBinary,
+		Counter:            c.Counter,
+		FrozenCounter:      c.FrozenCounter,
+		Analog:             c.Analog,
+		FrozenAnalog:       c.FrozenAnalog,
+		TimeAndInterval:    c.TimeAndInterval,
+		VirtualTerminal:    c.VirtualTerminal,
+		BinaryOutputStatus: c.BinaryOutputStatus,
+		AnalogOutputStatus: c.AnalogOutputStatus,
+		OctetString:        c.OctetString,
+		Indexes:            c.Indexes,
+	}
+}
+
+// count returns how many points of a type there are.
+func (db *Database) count(pt dnp3.PointType) int { return typeCount(db.cfg, pt) }
+
+// extent returns one more than the highest index of a type.
+func (db *Database) extent(pt dnp3.PointType) int {
+	if list := db.cfg.Indexes[pt]; len(list) > 0 {
+		return int(list[len(list)-1]) + 1
+	}
+	return db.count(pt)
+}
+
+// has reports whether a type has a point at an index.
+func (db *Database) has(pt dnp3.PointType, index uint16) bool {
+	if list, sparse := db.cfg.Indexes[pt]; sparse {
+		_, ok := slices.BinarySearch(list, index)
+		return ok
+	}
+	return int(index) < db.count(pt)
+}
+
+// eachRun calls fn for each run of consecutive points a type has from start
+// through stop. A type without gaps has at most one.
+func (db *Database) eachRun(pt dnp3.PointType, start, stop uint16, fn func(start, stop uint16)) {
+	list, sparse := db.cfg.Indexes[pt]
+	if !sparse {
+		if n := db.count(pt); int(start) < n && start <= stop {
+			fn(start, uint16(min(int(stop), n-1)))
+		}
+		return
+	}
+	i, _ := slices.BinarySearch(list, start)
+	for i < len(list) && list[i] <= stop {
+		j := i
+		for j+1 < len(list) && list[j+1] == list[j]+1 && list[j+1] <= stop {
+			j++
+		}
+		fn(list[i], list[j])
+		i = j + 1
 	}
 }
 
@@ -223,7 +345,7 @@ func eventVariationEncodable(pt dnp3.PointType, v uint8) bool {
 }
 
 func setConfig[T any](pts []point[T], i int, cfg PointConfig) bool {
-	if i < 0 || i >= len(pts) {
+	if !present(pts, i) {
 		return false
 	}
 	if cfg.StaticVariation == 0 {
@@ -296,7 +418,7 @@ func (db *Database) UpdateBinary(index uint16, v dnp3.Binary) {
 	defer db.mu.Unlock()
 
 	i := int(index)
-	if i >= len(db.binary) {
+	if !present(db.binary, i) {
 		return
 	}
 	p := &db.binary[i]
@@ -316,7 +438,7 @@ func (db *Database) UpdateDoubleBit(index uint16, v dnp3.DoubleBitBinary) {
 	defer db.mu.Unlock()
 
 	i := int(index)
-	if i >= len(db.doubleBit) {
+	if !present(db.doubleBit, i) {
 		return
 	}
 	p := &db.doubleBit[i]
@@ -336,7 +458,7 @@ func (db *Database) UpdateBinaryOutputStatus(index uint16, v dnp3.BinaryOutputSt
 	defer db.mu.Unlock()
 
 	i := int(index)
-	if i >= len(db.binaryOut) {
+	if !present(db.binaryOut, i) {
 		return
 	}
 	p := &db.binaryOut[i]
@@ -361,7 +483,7 @@ func (db *Database) UpdateCounter(index uint16, v dnp3.Counter) {
 // setCounter stores a counter value and raises an event if it moved enough.
 func (db *Database) setCounter(index uint16, v dnp3.Counter) {
 	i := int(index)
-	if i >= len(db.counter) {
+	if !present(db.counter, i) {
 		return
 	}
 	p := &db.counter[i]
@@ -381,7 +503,7 @@ func (db *Database) UpdateFrozenCounter(index uint16, v dnp3.FrozenCounter) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
-	if int(index) < len(db.frozen) {
+	if present(db.frozen, int(index)) {
 		db.setFrozen(int(index), v, false)
 	}
 }
@@ -391,7 +513,8 @@ func (db *Database) UpdateFrozenCounter(index uint16, v dnp3.FrozenCounter) {
 // UpdateFrozenCounter and the freeze functions so the two cannot disagree
 // about anything else. The caller holds db.mu.
 //
-// A freeze is itself the news. The master asked for a snapshot, and the event
+// A freeze is itself the news, unless the database is configured with
+// FrozenEventsOnChange. The master asked for a snapshot, and the event
 // is how it learns when the snapshot was taken: a counter that has not moved
 // since the last freeze is frozen again all the same, at a new time, and
 // leaving its event out would make it look as though that point was never
@@ -420,7 +543,7 @@ func (db *Database) UpdateAnalog(index uint16, v dnp3.Analog) {
 	defer db.mu.Unlock()
 
 	i := int(index)
-	if i >= len(db.analog) {
+	if !present(db.analog, i) {
 		return
 	}
 	p := &db.analog[i]
@@ -441,7 +564,7 @@ func (db *Database) UpdateAnalogOutputStatus(index uint16, v dnp3.AnalogOutputSt
 	defer db.mu.Unlock()
 
 	i := int(index)
-	if i >= len(db.analogOut) {
+	if !present(db.analogOut, i) {
 		return
 	}
 	p := &db.analogOut[i]
@@ -516,7 +639,7 @@ func (db *Database) RaiseBinaryCommandEvent(index uint16, state bool, status dnp
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
-	if int(index) >= len(db.binaryOut) {
+	if !present(db.binaryOut, int(index)) {
 		return
 	}
 	cfg := db.binaryOut[index].cfg
@@ -543,7 +666,7 @@ func (db *Database) RaiseAnalogCommandEvent(index uint16, value float64, command
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
-	if int(index) >= len(db.analogOut) {
+	if !present(db.analogOut, int(index)) {
 		return
 	}
 	cfg := db.analogOut[index].cfg
@@ -584,7 +707,7 @@ func (db *Database) UpdateOctetString(index uint16, v dnp3.OctetString) {
 	defer db.mu.Unlock()
 
 	i := int(index)
-	if i >= len(db.octet) {
+	if !present(db.octet, i) {
 		return
 	}
 	if len(v) > dnp3.MaxOctetStringLen {
@@ -658,7 +781,7 @@ func (db *Database) AnalogOutputStatus(index uint16) (dnp3.AnalogOutputStatus, P
 func get[T any](pts []point[T], index uint16) (T, PointConfig, bool) {
 	var zero T
 	i := int(index)
-	if i < 0 || i >= len(pts) {
+	if !present(pts, i) {
 		return zero, PointConfig{}, false
 	}
 	return pts[i].value, pts[i].cfg, true
@@ -707,9 +830,12 @@ func (db *Database) freezeRange(start, stop uint16, at dnp3.Timestamp, clear boo
 	// The two bounds are separate: a counter with no frozen counter of the
 	// same index has nothing to freeze into, but FREEZE_CLEAR still clears it.
 	for i := int(start); i <= int(stop) && i < len(db.counter); i++ {
+		if !present(db.counter, i) {
+			continue
+		}
 		c := db.counter[i].value
-		if i < len(db.frozen) {
-			db.setFrozen(i, dnp3.FrozenCounter{Value: c.Value, Flags: c.Flags, Time: at}, true)
+		if present(db.frozen, i) {
+			db.setFrozen(i, dnp3.FrozenCounter{Value: c.Value, Flags: c.Flags, Time: at}, !db.cfg.FrozenEventsOnChange)
 		}
 		if clear {
 			db.setCounter(uint16(i), dnp3.Counter{Value: 0, Flags: c.Flags, Time: at})

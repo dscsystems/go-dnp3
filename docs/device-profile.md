@@ -107,8 +107,8 @@ Of note:
   by a master writing g80v1 index 7.
 - `EVENT_BUFFER_OVERFLOW` is latched when events are dropped, which is the only
   way a master learns its sequence-of-events record has a hole in it.
-- `NEED_TIME` is asserted until a master writes the clock, and it downgrades
-  the quality of every timestamp the outstation reports.
+- `NEED_TIME` is asserted until a master writes the clock (or not at the start,
+  with `Clock.Synchronized`), and it downgrades the quality of every timestamp the outstation reports.
 
 ### Event reads
 
@@ -172,9 +172,9 @@ misparsing the rest of the fragment, but no codec turns them into values.
 | Variations without flags | Used only for points whose flags are just ONLINE; any other point is reported in the matching variation with flags |
 | Packed variations | g1v1, g3v1 and g10v1 reported a bit (or two) per point |
 | Response order | Events first, then static data, whatever order the request named them in |
-| Reads of missing points | The points that exist are reported; a range or index past the last sets `PARAMETER_ERROR`, a type the device has none of sets `OBJECT_UNKNOWN` |
+| Reads of missing points | The points that exist are reported; a range or index naming a missing one sets `PARAMETER_ERROR`, a type the device has none of sets `OBJECT_UNKNOWN` |
 | Event generation | On value or quality change; analogs and counters honour a deadband |
-| Freezes | Every frozen point raises an event, changed or not: the freeze is the news |
+| Freezes | Every frozen point raises an event, changed or not: the freeze is the news. With `Database.FrozenEventsOnChange`, only points whose frozen value or flags changed do |
 | Deadband reference | The last **reported** value, not the last stored one |
 | Event classes | 1, 2, 3 assignable per point; class 0 for static data |
 | Event buffer | Configurable capacity, oldest discarded on overflow |

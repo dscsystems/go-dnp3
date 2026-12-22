@@ -84,22 +84,17 @@ func (b *responseBuilder) done() [][]byte {
 // range spanning a fragment boundary is split into two headers rather than
 // being truncated.
 func (s *Session) buildStaticRange(b *responseBuilder, pt dnp3.PointType, variation uint8, start, stop uint16) {
-	counts := s.db.Counts()
-	limit := typeCount(counts, pt)
-	if limit == 0 {
-		return
-	}
-	if pt == dnp3.TypeOctetString {
-		s.buildOctetStrings(b, start, min(stop, uint16(limit-1)))
-		return
-	}
-	if int(stop) >= limit {
-		stop = uint16(limit - 1)
-	}
-	if start > stop {
-		return
-	}
+	s.db.eachRun(pt, start, stop, func(start, stop uint16) {
+		if pt == dnp3.TypeOctetString {
+			s.buildOctetStrings(b, start, stop)
+			return
+		}
+		s.buildStaticPoints(b, pt, variation, start, stop)
+	})
+}
 
+// buildStaticPoints is buildStaticRange for points that all exist.
+func (s *Session) buildStaticPoints(b *responseBuilder, pt dnp3.PointType, variation uint8, start, stop uint16) {
 	// Each point is reported in the variation reportVariation picks for it,
 	// which can differ from one point to the next. An object header carries
 	// exactly one variation, so points that disagree cannot share one: the
@@ -186,32 +181,41 @@ func forEachPointRun(h app.ObjectHeader, fn func(start, stop uint16)) bool {
 
 // checkStaticRead sets the indication a read of static points earns when it
 // names points the device does not have: OBJECT_UNKNOWN when it has none of
-// the type at all, PARAMETER_ERROR when the range or the listed indexes reach
-// past the last one. The points that do exist are reported regardless; the
+// the type at all, PARAMETER_ERROR when the range or the listed indexes name
+// one that is missing. The points that do exist are reported regardless; the
 // indication is what tells the master the rest were not left out by accident.
 func (s *Session) checkStaticRead(pt dnp3.PointType, h app.ObjectHeader) {
-	n := typeCount(s.db.Counts(), pt)
-	if n == 0 {
+	if s.db.count(pt) == 0 {
 		s.iin = s.iin.Set(app.IINObjectUnknown)
 		return
 	}
-	if namesBeyond(h, n) {
+	if s.db.namesMissing(pt, h) {
 		s.iin = s.iin.Set(app.IINParameterError)
 	}
 }
 
-// namesBeyond reports whether a request header names a point index of n or
-// more. All objects names only the points there are, and a count without an
-// index prefix names none in particular.
-func namesBeyond(h app.ObjectHeader, n int) bool {
+// namesMissing reports whether a request header names a point the database
+// does not have. All objects names only the points there are, and a count
+// without an index prefix names none in particular.
+func (db *Database) namesMissing(pt dnp3.PointType, h app.ObjectHeader) bool {
 	spec := h.Range.Spec
 	switch {
 	case spec.IsStartStop():
-		return h.Range.Stop >= uint32(n) || h.Range.Start > h.Range.Stop
+		if h.Range.Start > h.Range.Stop || h.Range.Stop >= uint32(db.extent(pt)) {
+			return true
+		}
+		// The range has a gap unless its points make one run covering it.
+		missing := true
+		db.eachRun(pt, uint16(h.Range.Start), uint16(h.Range.Stop), func(start, stop uint16) {
+			if uint32(start) == h.Range.Start && uint32(stop) == h.Range.Stop {
+				missing = false
+			}
+		})
+		return missing
 	case spec.IsCount() && h.Qualifier.IndexPrefix().IsIndex():
 		width := h.Qualifier.IndexPrefix().Octets()
 		for off := 0; off+width <= len(h.Data); off += width {
-			if readPrefix(h.Data[off:], width) >= uint32(n) {
+			if index := readPrefix(h.Data[off:], width); index > 0xFFFF || !db.has(pt, uint16(index)) {
 				return true
 			}
 		}
@@ -466,6 +470,8 @@ func typeCount(c DatabaseConfig, pt dnp3.PointType) int {
 		return c.AnalogOutputStatus
 	case dnp3.TypeOctetString:
 		return c.OctetString
+	case dnp3.TypeVirtualTerminal:
+		return c.VirtualTerminal
 	}
 	return 0
 }
