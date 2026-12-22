@@ -57,6 +57,12 @@ func ParseFragment(sizer ObjectSizer, buf []byte) (Fragment, error) {
 			// freeze. The group is the first octet of the header.
 			objectCarriesData = buf[off] == 50
 		}
+		if off == n && len(buf)-off >= 2 && buf[off] == 120 && buf[off+1] == 3 {
+			// An aggressive mode request opens with a g120v3 naming the user
+			// and the sequence number, whatever its function: a read or a
+			// restart sent that way carries this one object's data too.
+			objectCarriesData = true
+		}
 		oh, used, err := ParseObjectHeader(sizer, buf[off:], off, objectCarriesData)
 		if err != nil {
 			return frag, fmt.Errorf("object header at offset %d: %w", off, err)

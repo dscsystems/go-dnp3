@@ -90,6 +90,9 @@ func TestAuthenticationEvents(t *testing.T) {
 	h.rawExchange(app.FuncRead, hdr)
 	ev.find(t, secevent.KindAuthObjectSmuggled, nil)
 
+	h.rawExchange(app.FuncDirectOperate, aggressive(1, crobHeader(1, dnp3.ControlLatchOn))...)
+	ev.find(t, secevent.KindProtoSecureAuthUnsupported, func(e secevent.Event) bool { return e.Action == secevent.Rejected })
+
 	h.sendRaw(app.BuildRequest(nil, app.Control{Fir: true, Fin: true, Seq: 5}, app.FuncAuthRequestNoAck))
 	ev.find(t, secevent.KindAuthErrorReceived, nil)
 }

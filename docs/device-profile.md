@@ -339,7 +339,9 @@ Listed rather than left to be discovered:
   expiry, function authorization, and security statistic reads/events. Both
   peers opt in using `Config.SecureAuthentication`. Aggressive mode, authenticated
   unsolicited traffic, remote user/update-key management, other MAC algorithms,
-  and a complete certified SAv5 profile are not implemented. TLS is a separate
+  and a complete certified SAv5 profile are not implemented. An outstation
+  discards an aggressive mode request and answers it with error code 4,
+  aggressive mode not supported (g120v7). TLS is a separate
   transport feature and does not substitute for DNP3 Secure Authentication.
 
   Every request that changes state is critical and is challenged: writes,
