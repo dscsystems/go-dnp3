@@ -33,6 +33,10 @@ type Channel interface {
 // connections.
 var ErrClosed = errors.New("channel: closed")
 
+// ErrNoPeer is returned by a write on a UDP channel that has no configured
+// remote address and has not yet heard from anyone.
+var ErrNoPeer = errors.New("channel: no UDP peer known yet")
+
 // Retry describes how long to wait between connection attempts.
 //
 // The jitter matters more than it looks. A substation that loses a switch

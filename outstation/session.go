@@ -365,10 +365,12 @@ type Session struct {
 	syncedAt     time.Time
 
 	// unsolClasses is the mask of classes the master has enabled for
-	// unsolicited reporting. Unsolicited transmission itself is not
-	// implemented yet; the flag is tracked so the enable and disable requests
-	// are answered truthfully rather than silently ignored.
+	// unsolicited reporting.
 	unsolClasses dnp3.Class
+
+	// peer is the link address of the master last heard from on this
+	// connection, which is where the idle keep-alive probe goes.
+	peer uint16
 
 	// pendingConfirm is the sequence number of a response awaiting an
 	// application confirmation, and confirmDeadline when it expires.
@@ -394,6 +396,17 @@ type Session struct {
 	// response, reusing the sequence number precisely so the outstation can
 	// recognise the repeat; answering it from here rather than running it
 	// again is what keeps one operator action from operating a point twice.
+	lastReqValid   bool
+	lastReqSource  uint16
+	lastReqSeq     uint8
+	lastReqFrag    []byte
+	lastRespBodies [][]byte
+	lastRespEvents bool
+	// lastRespErrors is the request error indications that response carried.
+	// They are cleared once reported, so a replay has to put them back: the
+	// repeat is owed the same answer, refusal and all.
+	lastRespErrors app.IIN
+
 	// freezes are the FREEZE_AT_TIME schedules waiting for their moment.
 	freezes []freezeSchedule
 
@@ -406,17 +419,6 @@ type Session struct {
 	// expected to finish, so a second request for it while it is still under
 	// way is answered ALREADY_EXECUTING instead of being carried out twice.
 	restartUntil time.Time
-
-	lastReqValid   bool
-	lastReqSource  uint16
-	lastReqSeq     uint8
-	lastReqFrag    []byte
-	lastRespBodies [][]byte
-	lastRespEvents bool
-	// lastRespErrors is the request error indications that response carried.
-	// They are cleared once reported, so a replay has to put them back: the
-	// repeat is owed the same answer, refusal and all.
-	lastRespErrors app.IIN
 
 	// sel is the live select-before-operate reservation, and cmds executes
 	// the controls themselves.
@@ -588,7 +590,20 @@ func (s *Session) applyRestart() {
 	}
 	s.iin = s.iin.Set(app.IINDeviceRestart)
 	s.resetClock()
+	s.forgetExchange()
+}
+
+// forgetExchange drops what was in progress with a master that will not now
+// finish it: a response awaiting confirmation, a selection awaiting its
+// operate and the unsolicited state. Events selected for a response go back
+// in the queue, or the next confirmation would discard them unsent.
+func (s *Session) forgetExchange() {
+	s.awaitingConfirm = false
+	s.pendingBodies = nil
+	s.pendingIndex = 0
+	s.sel.clear()
 	s.unsol.reset()
+	s.db.events.Unselect()
 }
 
 // Database returns the point database. Prefer [Session.Update] for
@@ -737,16 +752,18 @@ func (s *Session) serve(ctx context.Context, conn io.ReadWriteCloser) ending {
 	idle := idleState{lastFrame: time.Now()}
 
 	s.connected = true
+	s.peer = s.cfg.RemoteAddr
 	// Cached application replies belong to this connection, including file
 	// authentication keys and requests with device side effects.
 	s.lastReqValid = false
 	s.deferredRead = nil
-	s.unsol.reset()
+	s.forgetExchange()
 	s.applyRestart()
 	s.setServing(true)
 	defer func() {
 		s.setServing(false)
 		s.connected = false
+		s.forgetExchange()
 		// A transfer belongs to the connection it started on: the master that
 		// opened it cannot come back to the same handle, and holding the file
 		// open would deny the next one.
@@ -923,7 +940,7 @@ func (s *Session) checkIdle(w io.Writer, st *idleState, now time.Time) (ending, 
 			return ending{}, false
 		}
 		st.probedAt = now
-		if err := s.stack.SendLinkStatusRequest(w); err != nil {
+		if err := s.stack.SendLinkStatusRequestTo(w, s.peer); err != nil {
 			return ending{reason: "the keep-alive probe could not be sent", err: err}, true
 		}
 		s.linkDeadline = now.Add(s.cfg.LinkTimeout)

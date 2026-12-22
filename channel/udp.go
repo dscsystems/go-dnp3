@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/dscsystems/go-dnp3/secevent"
 )
@@ -62,6 +63,10 @@ type udpChannel struct {
 	conn   *net.UDPConn
 	remote *net.UDPAddr
 	closed bool
+
+	// rmu is held while the socket is being read, so that closing a
+	// connection can wait for its reader to leave.
+	rmu sync.Mutex
 
 	// foreign counts datagrams that came from someone other than the peer,
 	// and dropped those PinPeer refused.
@@ -159,6 +164,8 @@ type udpConn struct {
 	rbuf    []byte
 	pending []byte
 
+	closed atomic.Bool
+
 	// check, when set, decides whether a peer this connection is about to
 	// learn may be served; refused remembers the ones it turned away, so a
 	// refused peer costs one check rather than one per datagram.
@@ -184,8 +191,11 @@ func (u *udpConn) Read(p []byte) (int, error) {
 			u.rbuf = make([]byte, maxDatagram)
 		}
 
-		n, addr, err := conn.ReadFromUDP(u.rbuf)
+		n, addr, err := u.receive(conn)
 		if err != nil {
+			if u.closed.Load() {
+				return 0, ErrClosed
+			}
 			return 0, err
 		}
 
@@ -323,14 +333,45 @@ func (u *udpConn) send(p []byte) (int, error) {
 	if remote == nil {
 		// Nothing has been heard from yet, so there is nowhere to send. This
 		// is normal for an outstation that has not been polled.
-		return 0, fmt.Errorf("channel: no UDP peer known yet")
+		return 0, ErrNoPeer
 	}
 	return conn.WriteToUDP(p, remote)
 }
 
-// Close does not close the socket: the channel owns it, and a session
-// reconnecting must find it still there.
-func (u *udpConn) Close() error { return nil }
+// Close ends a Read in progress and fails later ones. It does not close the
+// socket: the channel owns it, and a session reconnecting must find it still
+// there. A reader left running would swallow datagrams meant for the next
+// connection.
+func (u *udpConn) Close() error {
+	if u.closed.Swap(true) {
+		return nil
+	}
+	u.ch.mu.Lock()
+	conn := u.ch.conn
+	u.ch.mu.Unlock()
+	if conn == nil {
+		return nil
+	}
+	// A deadline in the past wakes the reader; it is lifted again once the
+	// reader has let go of the socket.
+	if err := conn.SetReadDeadline(time.Unix(1, 0)); err != nil {
+		return nil //nolint:nilerr // the socket is closed: nothing is reading it
+	}
+	u.ch.rmu.Lock()
+	defer u.ch.rmu.Unlock()
+	_ = conn.SetReadDeadline(time.Time{})
+	return nil
+}
+
+// receive reads one datagram, unless the connection has been closed.
+func (u *udpConn) receive(conn *net.UDPConn) (int, *net.UDPAddr, error) {
+	u.ch.rmu.Lock()
+	defer u.ch.rmu.Unlock()
+	if u.closed.Load() {
+		return 0, nil, ErrClosed
+	}
+	return conn.ReadFromUDP(u.rbuf)
+}
 
 // foreignSource reports a datagram from someone other than the peer.
 func (c *udpChannel) foreignSource(from, peer *net.UDPAddr, action secevent.Action, what string) {

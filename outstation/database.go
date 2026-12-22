@@ -718,7 +718,8 @@ func (db *Database) UpdateOctetString(index uint16, v dnp3.OctetString) {
 
 	p := &db.octet[i]
 	changed := !bytes.Equal(p.value, v)
-	p.value = append(p.value[:0], v...)
+	// A new slice each time: queued events still hold the old one.
+	p.value = append(dnp3.OctetString(nil), v...)
 	if changed {
 		db.raise(p.cfg, Event{
 			Type: dnp3.TypeOctetString, Index: index,

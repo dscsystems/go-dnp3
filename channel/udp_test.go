@@ -1,6 +1,7 @@
 package channel
 
 import (
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -342,5 +343,52 @@ func TestUDPNewSenderIsCheckedBeforeItIsFollowed(t *testing.T) {
 				t.Fatalf("the accepted peer got %q, %v", buf[:n], err)
 			}
 		})
+	}
+}
+
+// A closed connection stops reading the shared socket, so what arrives next
+// goes to the connection that replaces it.
+func TestUDPCloseEndsTheReader(t *testing.T) {
+	server := UDPChannel(UDPConfig{LocalAddr: "127.0.0.1:0"})
+	t.Cleanup(func() { _ = server.Close() })
+	old, err := server.Connect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ended := make(chan error, 1)
+	go func() {
+		_, err := old.Read(make([]byte, 64))
+		ended <- err
+	}()
+	time.Sleep(50 * time.Millisecond) // let the reader block on the socket
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-ended:
+		if !errors.Is(err, ErrClosed) {
+			t.Errorf("Read: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Read did not return")
+	}
+
+	next, err := server.Connect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := net.Dial("udp", ServerAddr(server).String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = client.Close() }()
+	if _, err := client.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 64)
+	setDeadline(t, next, 2*time.Second)
+	n, err := next.Read(buf)
+	if err != nil || string(buf[:n]) != "hello" {
+		t.Errorf("Read = %q, %v", buf[:n], err)
 	}
 }

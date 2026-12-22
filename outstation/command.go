@@ -122,6 +122,8 @@ type selection struct {
 	objects []byte
 	seq     uint8
 	expires time.Time
+	// source is the master that selected, which alone may operate.
+	source uint16
 }
 
 // clear discards the selection.
@@ -203,10 +205,16 @@ func (s *Session) onCommand(w io.Writer, r stack.Received, frag app.Fragment) er
 	var selectStatus = dnp3.CommandSuccess
 	fault := faultNone
 	if opType == OperateSelected {
-		selectStatus, fault = s.sel.matches(objectsRaw, frag.Header.Control.Seq, now)
-		// The selection is consumed either way: a failed operate must not
-		// leave a reservation an operator could stumble into later.
-		s.sel.clear()
+		if s.sel.active && s.sel.source != r.Source {
+			// Another master's selection: it is not this one's to operate,
+			// nor to consume.
+			selectStatus, fault = dnp3.CommandNoSelect, faultNoSelect
+		} else {
+			selectStatus, fault = s.sel.matches(objectsRaw, frag.Header.Control.Seq, now)
+			// The selection is consumed either way: a failed operate must
+			// not leave a reservation an operator could stumble into later.
+			s.sel.clear()
+		}
 	}
 
 	body, outcomes := s.executeCommands(frag, opType, selectStatus, now)
@@ -238,6 +246,7 @@ func (s *Session) onSelect(w io.Writer, r stack.Received, frag app.Fragment, obj
 		s.sel.active = true
 		s.sel.objects = append(s.sel.objects[:0], objectsRaw...)
 		s.sel.seq = frag.Header.Control.Seq
+		s.sel.source = r.Source
 		s.sel.expires = now.Add(s.cfg.SelectTimeout)
 	} else {
 		s.sel.clear()
