@@ -144,6 +144,42 @@ func (s *Session) authenticationError(w io.Writer, r stack.Received, seq uint8, 
 	return err
 }
 
+// isAggressiveMode reports whether a request tries to authenticate itself in
+// aggressive mode: it opens with a g120v3 and closes with a g120v9 holding the
+// MAC. Either object alone is a broken attempt at the same thing, and is no
+// more fit to be challenged and executed.
+func isAggressiveMode(f app.Fragment) bool {
+	for _, h := range f.Objects {
+		if h.Group == 120 && (h.Variation == 3 || h.Variation == 9) {
+			return true
+		}
+	}
+	return false
+}
+
+// refuseAggressiveMode discards an aggressive mode request and tells the master
+// that the mode is not supported, as IEEE 1815-2012 Table 7-8 has a station
+// with aggressive mode disabled do. Challenging it instead would execute the
+// request and still report its g120 objects as unknown, and a master that took
+// that for a refusal and tried again would operate the point twice.
+//
+// A challenge already outstanding is left alone: the request is discarded, so
+// it changes nothing.
+func (s *Session) refuseAggressiveMode(w io.Writer, r stack.Received, frag app.Fragment) error {
+	s.countSecurity(0)
+	s.countSecurity(9)
+	s.emitApp(secevent.KindProtoSecureAuthUnsupported, r, &frag.Header, secevent.Rejected,
+		fmt.Sprintf("%s in aggressive mode, which is not supported", frag.Header.Func), nil)
+	if r.Broadcast {
+		return nil
+	}
+	var user uint16
+	if h := frag.Objects[0]; h.Group == 120 && h.Variation == 3 && len(h.Data) >= 6 {
+		user = binary.LittleEndian.Uint16(h.Data[4:])
+	}
+	return s.authenticationError(w, r, frag.Header.Control.Seq, user, 4)
+}
+
 func (s *Session) challengeRequest(w io.Writer, r stack.Received, frag app.Fragment) error {
 	if r.Broadcast {
 		s.countSecurity(9)

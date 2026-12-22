@@ -1051,6 +1051,9 @@ func (s *Session) handleAuthenticated(w io.Writer, r stack.Received, authenticat
 		}
 		return s.onAuthentication(w, r, frag)
 	}
+	if s.cfg.SecureAuthentication != nil && isAggressiveMode(frag) {
+		return s.refuseAggressiveMode(w, r, frag)
+	}
 	if !authenticated && s.cfg.SecureAuthentication != nil && (criticalFunction(frag.Header.Func) || hasAuthenticationObject(frag)) {
 		return s.challengeRequest(w, r, frag)
 	}

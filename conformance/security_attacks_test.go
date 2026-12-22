@@ -342,19 +342,7 @@ func TestSecurityStatisticsCountRejectedAuthentications(t *testing.T) {
 	h, _ := secureHarness(t, &outstation.SecureAuthenticationConfig{})
 	control := establishSessionKeys(t, h)
 
-	read := func() map[uint16]uint32 {
-		r := h.request(app.FuncRead, app.ReadAllObjects(121, 1))
-		out := map[uint16]uint32{}
-		for _, o := range r.Objects {
-			if o.Group != 121 || len(o.Data) != 7 {
-				t.Fatalf("unexpected object g%dv%d with %d octets", o.Group, o.Variation, len(o.Data))
-			}
-			out[uint16(o.Range.Start)] = binary.LittleEndian.Uint32(o.Data[3:])
-		}
-		return out
-	}
-
-	before := read()
+	before := securityStats(t, h)
 	if len(before) != 18 {
 		t.Fatalf("%d statistics, want 18", len(before))
 	}
@@ -364,7 +352,7 @@ func TestSecurityStatisticsCountRejectedAuthentications(t *testing.T) {
 	bad[0] ^= 1
 	sendReply(h, c.Sequence, bad)
 
-	after := read()
+	after := securityStats(t, h)
 	changed := 0
 	for i, v := range after {
 		if v > before[i] {
@@ -376,5 +364,108 @@ func TestSecurityStatisticsCountRejectedAuthentications(t *testing.T) {
 	}
 	if after[2] != before[2]+1 {
 		t.Errorf("statistic 2 (rejected replies) went %d -> %d, want one more", before[2], after[2])
+	}
+}
+
+// securityStats reads the security statistics, group 121.
+func securityStats(t *testing.T, h *harness) map[uint16]uint32 {
+	t.Helper()
+	out := map[uint16]uint32{}
+	for _, o := range h.request(app.FuncRead, app.ReadAllObjects(121, 1)).Objects {
+		if o.Group != 121 || len(o.Data) != 7 {
+			t.Fatalf("unexpected object g%dv%d with %d octets", o.Group, o.Variation, len(o.Data))
+		}
+		out[uint16(o.Range.Start)] = binary.LittleEndian.Uint32(o.Data[3:])
+	}
+	return out
+}
+
+// aggressive wraps objects as an aggressive mode request: a g120v3 in front and
+// a g120v9 behind.
+func aggressive(user uint16, objs ...app.ObjectHeader) []app.ObjectHeader {
+	first := app.ObjectHeader{
+		Group: 120, Variation: 3,
+		Qualifier: app.MakeQualifier(app.PrefixNone, app.RangeCount8),
+		Range:     app.Range{Spec: app.RangeCount8, Count: 1},
+		Data:      binary.LittleEndian.AppendUint16(binary.LittleEndian.AppendUint32(nil, 2), user),
+	}
+	last, _ := app.FreeFormat(120, 9, make([]byte, 16))
+	return append(append([]app.ObjectHeader{first}, objs...), last)
+}
+
+// Aggressive mode is not supported, and the master is told so with error 4
+// (IEEE 1815-2012 Table 7-8). The request used to be challenged, and executed
+// once the challenge was answered, while the response said OBJECT_UNKNOWN.
+func TestAggressiveModeIsRefused(t *testing.T) {
+	crob := crobHeader(1, dnp3.ControlLatchOn)
+	full := aggressive(1, crob)
+	for _, tc := range []struct {
+		name string
+		fc   app.FuncCode
+		objs []app.ObjectHeader
+		user uint16
+	}{
+		{"direct operate", app.FuncDirectOperate, full, 1},
+		{"operate", app.FuncOperate, full, 1},
+		{"no-reply function", app.FuncDirectOperateNR, full, 1},
+		{"read", app.FuncRead, aggressive(1, app.ReadAllObjects(60, 1)), 1},
+		{"cold restart", app.FuncColdRestart, aggressive(1), 1},
+		{"freeze", app.FuncImmedFreeze, aggressive(1, app.ReadAllObjects(20, 0)), 1},
+		{"enable unsolicited", app.FuncEnableUnsolicited, aggressive(1, app.ReadAllObjects(60, 2)), 1},
+		{"no MAC", app.FuncDirectOperate, full[:2], 1},
+		{"MAC only", app.FuncDirectOperate, full[1:], 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, rec := secureHarness(t, &outstation.SecureAuthenticationConfig{})
+			establishSessionKeys(t, h)
+			before := securityStats(t, h)
+
+			_, resp := h.rawExchange(tc.fc, tc.objs...)
+			if resp.Header.Func != app.FuncAuthResponse {
+				t.Fatalf("answered with %v, want an authentication error", resp.Header.Func)
+			}
+			e := authObject(t, resp, 7)
+			if len(e) < 9 || e[8] != 4 {
+				t.Fatalf("error object % x, want code 4", e)
+			}
+			if user := binary.LittleEndian.Uint16(e[4:]); user != tc.user {
+				t.Errorf("error names user %d, want %d", user, tc.user)
+			}
+			after := securityStats(t, h)
+			for i, name := range map[uint16]string{0: "unexpected messages", 9: "discarded messages", 10: "error messages sent"} {
+				if after[i] != before[i]+1 {
+					t.Errorf("%s went from %d to %d, want one more", name, before[i], after[i])
+				}
+			}
+			if rec.operates != 0 {
+				t.Errorf("the discarded request operated %d time(s)", rec.operates)
+			}
+		})
+	}
+}
+
+// A discarded request changes nothing, so the challenge outstanding when it
+// arrives can still be answered.
+func TestAggressiveModeLeavesTheOutstandingChallenge(t *testing.T) {
+	h, rec := secureHarness(t, &outstation.SecureAuthenticationConfig{})
+	control := establishSessionKeys(t, h)
+	req, chal, c := challengeFor(t, h, app.FuncDirectOperate, crobHeader(1, dnp3.ControlLatchOn))
+
+	_, resp := h.rawExchange(app.FuncDirectOperate, aggressive(1, crobHeader(0, dnp3.ControlLatchOn))...)
+	authObject(t, resp, 7)
+
+	sendReply(h, c.Sequence, security.MAC(control, chal.Raw, req))
+	waitFor(t, func() bool { return rec.operates == 1 })
+}
+
+func TestBroadcastAggressiveModeIsNotAnswered(t *testing.T) {
+	h, rec := secureHarness(t, &outstation.SecureAuthenticationConfig{})
+	establishSessionKeys(t, h)
+
+	before := h.count()
+	h.sendTo(0xFFFF, app.FuncDirectOperate, aggressive(1, crobHeader(1, dnp3.ControlLatchOn))...)
+	settle()
+	if rec.operates != 0 || h.count() != before {
+		t.Fatalf("broadcast: %d operates, %d unexpected fragment(s)", rec.operates, h.count()-before)
 	}
 }

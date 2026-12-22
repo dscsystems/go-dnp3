@@ -529,7 +529,7 @@ for example on a point-to-point link.
 | `proto.invalid_response` | Warning | T0856 | M | The response's function and UNS bit disagree. |
 | `proto.parameter_error` | Notice |  | O | The outstation answered IIN2.2 (parameter error): an index beyond the database, a bad time write, or a bad deadband or freeze. |
 | `proto.field_invalid` | Warning |  | O | A well-formed object carries an invalid field: a reserved CROB operation type, a count of 0, a pulse with an on-time of 0, or a NaN/Inf analog output. Report only. |
-| `proto.secure_auth_unsupported` | Notice | T0846 | O | SAv5 traffic arrived at an outstation without SAv5 configured. Either a capability probe or a misconfigured master. |
+| `proto.secure_auth_unsupported` | Notice | T0846 | O | SAv5 traffic arrived at an outstation without SAv5 configured, or a request in aggressive mode, which is not supported. Either a capability probe or a misconfigured master. |
 
 ### 10.7 Access (`access.*`)
 
