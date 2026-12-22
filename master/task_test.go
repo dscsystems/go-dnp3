@@ -341,6 +341,39 @@ func TestCommandIndexAbove255IsNotTruncated(t *testing.T) {
 	}
 }
 
+// Every index fits a one-octet prefix, but 256 objects do not fit a one-octet
+// count: it wrapped to zero over 256 objects of data.
+func TestCommandRunAbove255WidensCount(t *testing.T) {
+	b := app.NewBuilder(0)
+	if err := b.SetHeader(app.Header{
+		Control: app.Control{Fir: true, Fin: true},
+		Func:    app.FuncDirectOperate,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cmds := make([]Command, 256)
+	for i := range cmds {
+		cmds[i] = AnalogOutputInt16(uint16(i%4), int16(i))
+	}
+	if err := buildCommands(b, cmds); err != nil {
+		t.Fatal(err)
+	}
+	frag, err := app.ParseRequest(nil, b.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frag.Objects) != 1 {
+		t.Fatalf("%d objects, want 1", len(frag.Objects))
+	}
+	h := frag.Objects[0]
+	if h.Qualifier != app.MakeQualifier(app.PrefixIndex2, app.RangeCount16) {
+		t.Fatalf("qualifier = %v, want 0x28", h.Qualifier)
+	}
+	if h.Range.Count != 256 {
+		t.Errorf("count = %d, want 256", h.Range.Count)
+	}
+}
+
 // A periodic task is re-queued only after it runs, so dropping it when the
 // outstation restarts ended the poll for good.
 func TestSchedulerClearKeepsPeriodicTasks(t *testing.T) {

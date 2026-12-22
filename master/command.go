@@ -186,8 +186,10 @@ func buildCommands(b *app.Builder, cmds []Command) error {
 
 		// The prefix must be wide enough for every index in the run: a
 		// one-octet prefix holds only 0-255, so index 300 would silently
-		// operate point 44.
-		wide := false
+		// operate point 44. The count must be wide enough too: a run of 256
+		// narrow commands wrapped a one-octet count to zero over 256 objects
+		// of data, which the outstation then misparses.
+		wide := len(run) > 0xFF
 		for _, c := range run {
 			if c.Index > 0xFF {
 				wide = true
