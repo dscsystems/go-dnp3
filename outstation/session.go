@@ -3,6 +3,7 @@ package outstation
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -648,7 +649,7 @@ func (s *Session) Run(ctx context.Context, ch channel.Channel) error {
 			return nil //nolint:nilerr // cancellation is a clean shutdown
 		}
 
-		conn, err := ch.Connect(ctx)
+		conn, err := s.connect(ctx, ch)
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, channel.ErrClosed) {
 				return nil //nolint:nilerr // cancellation is a clean shutdown
@@ -1446,6 +1447,8 @@ func (s *Session) onRead(w io.Writer, r stack.Received, frag app.Fragment) error
 			later = append(later, func() { s.readIIN(b, h) })
 		case h.Group == 50 && h.Variation == 4:
 			later = append(later, func() { s.readTimeIntervals(b, h) })
+		case h.Group == 34:
+			later = append(later, func() { s.readDeadbands(b, h) })
 		case h.Group >= 85 && h.Group <= 87:
 			later = append(later, func() { s.readDatasets(b, h) })
 		case h.Group == 121:
@@ -1659,6 +1662,63 @@ func (s *Session) writeDeadbands(h app.ObjectHeader) {
 		s.db.Configure(dnp3.TypeAnalog, index, cfg)
 		s.auditDeadband(index, old, value)
 		s.log.Debug("deadband written", "index", index, "value", value)
+	}
+}
+
+// readDeadbands answers a READ of group 34 with the analog deadbands, so a
+// master can read back what it wrote. Variation zero is answered with
+// variation 3, the floating-point form, which carries a fractional deadband
+// without loss.
+func (s *Session) readDeadbands(b *responseBuilder, h app.ObjectHeader) {
+	variation := h.Variation
+	if variation == 0 {
+		variation = 3
+	}
+	if variation > 3 {
+		s.iin = s.iin.Set(app.IINObjectUnknown)
+		return
+	}
+	n := s.db.Counts().Analog
+	if !forEachPointRun(h, func(start, stop uint16) {
+		if int(start) >= n {
+			return
+		}
+		stop = min(stop, uint16(n-1))
+		// A header per fragment's worth of points: one header cannot be split
+		// across fragments, and a few hundred deadbands outgrow one.
+		width := 4
+		if variation == 1 {
+			width = 2
+		}
+		for i := int(start); i <= int(stop); {
+			fit := (b.room() - app.ObjectHeaderSize - 4) / width // 4: a 16-bit range
+			if fit < 1 && len(b.cur) > 0 {
+				b.flush()
+				continue
+			}
+			first, last := i, min(i+max(fit, 1)-1, int(stop))
+			data := make([]byte, 0, (last-first+1)*width)
+			for ; i <= last; i++ {
+				_, cfg, _ := s.db.Analog(uint16(i))
+				data = appendDeadband(data, variation, cfg.Deadband)
+			}
+			b.add(rangeObjectHeader(objects.GV(34, variation), uint16(first), uint16(last), data))
+		}
+	}) {
+		s.iin = s.iin.Set(app.IINParameterError)
+	}
+}
+
+// appendDeadband encodes one group 34 value, saturating at the range of the
+// integer variations.
+func appendDeadband(dst []byte, variation uint8, v float64) []byte {
+	switch variation {
+	case 1:
+		return binary.LittleEndian.AppendUint16(dst, uint16(math.Round(min(max(v, 0), math.MaxUint16))))
+	case 2:
+		return binary.LittleEndian.AppendUint32(dst, uint32(math.Round(min(max(v, 0), math.MaxUint32))))
+	default:
+		return binary.LittleEndian.AppendUint32(dst, math.Float32bits(float32(v)))
 	}
 }
 
