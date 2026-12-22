@@ -74,9 +74,9 @@ Default maximum receive fragment: 2048 octets, configurable.
 | 11/12 | FREEZE_AT_TIME(_NR) | Yes | Yes; a time already past with no interval is refused with `PARAMETER_ERROR` |
 | 13 | COLD_RESTART | Yes | Yes |
 | 14 | WARM_RESTART | Yes | Yes |
-| 15–19 | INITIALIZE_DATA / INITIALIZE_APPL / START_APPL / STOP_APPL / SAVE_CONFIG | — | `Config.Management` handler |
+| 15–19 | INITIALIZE_DATA / INITIALIZE_APPL / START_APPL / STOP_APPL / SAVE_CONFIG | Yes | `Config.Management` handler |
 | 20/21 | ENABLE/DISABLE_UNSOLICITED | Yes | Yes |
-| 22 | ASSIGN_CLASS | — | Yes |
+| 22 | ASSIGN_CLASS | Yes | Yes |
 | 23 | DELAY_MEASURE | Yes | Yes |
 | 24 | RECORD_CURRENT_TIME | Yes (`SyncTimeRecorded`) | Yes |
 | 25 | OPEN_FILE | Yes | Yes |
@@ -85,7 +85,7 @@ Default maximum receive fragment: 2048 octets, configurable.
 | 28 | GET_FILE_INFO | Yes | Yes |
 | 29 | AUTHENTICATE_FILE | Yes; automatic with `FileCredentials` | `Files.Authenticate` handler; session-scoped keys |
 | 30 | ABORT_FILE | — | Yes |
-| 31 | ACTIVATE_CONFIG | — | `Config.ActivateConfig` handler; g91v1 results |
+| 31 | ACTIVATE_CONFIG | Yes | `Config.ActivateConfig` handler; g91v1 results |
 | 32/33 | Authentication | Symmetric key exchange and challenge replies | Symmetric key exchange, challenge verification and authentication errors |
 | 129 | RESPONSE | Receives | Sends |
 | 130 | UNSOLICITED_RESPONSE | Receives | Sends |

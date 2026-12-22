@@ -1253,7 +1253,10 @@ func (s *Session) SyncTime(ctx context.Context) error
 func (s *Session) SyncTimeWithDelay(ctx context.Context) error
 func (s *Session) SyncTimeRecorded(ctx context.Context) error
 func (s *Session) FreezeCounters(ctx context.Context, clear bool) error
+func (s *Session) FreezeCountersNoReply(ctx context.Context, clear bool) error
 func (s *Session) FreezeAtTime(ctx context.Context, at time.Time, interval time.Duration) error
+func (s *Session) Freeze(ctx context.Context, req FreezeRequest) error
+func (s *Session) AssignClass(ctx context.Context, class dnp3.Class, points ...PointSet) error
 func (s *Session) WriteTime(ctx context.Context, t time.Time) error
 func (s *Session) WriteDeadband(ctx context.Context, deadbands map[uint16]float32) error
 func (s *Session) EnableUnsolicited(ctx context.Context, mask dnp3.Class) error
@@ -1283,6 +1286,22 @@ and again every `interval` when that is non-zero. A refusal comes back as
 `dnp3.ErrRejected`, or `dnp3.ErrNotSupported` for `NO_FUNC_CODE_SUPPORT`; a time
 already past with no interval is refused.
 
+`Freeze` is the general form. `FreezeRequest` chooses the points — counters
+(group 20), analog inputs (group 30), all of them or an index range — and
+whether to clear, when to freeze, how often, and whether to ask for a response:
+
+```go
+// Every analog input and the first four counters, at midnight, unanswered.
+err := m.Freeze(ctx, master.FreezeRequest{
+    Points:  []master.PointSet{master.AllPoints(30), master.PointRange(20, 0, 3)},
+    At:      midnight,
+    NoReply: true,
+})
+```
+
+`AssignClass` moves points to an event class, or to none with `dnp3.ClassNone`.
+An outstation that refuses part of the request may have applied the rest.
+
 `WriteDeadband` takes at most 255 entries — the limit of the one-octet count —
 and rejects an empty map. A deadband is how a master tells an outstation how much
 a point must move before it is worth an event.
@@ -1290,6 +1309,23 @@ a point must move before it is worth an event.
 `Restart` returns when the request was *accepted*, not when the device is back:
 the outstation answers with how long it expects to be unavailable and then
 restarts.
+
+### Device management
+
+```go
+func (s *Session) InitializeData(ctx context.Context, points ...PointSet) error
+func (s *Session) InitializeApplication(ctx context.Context, names ...string) error
+func (s *Session) StartApplication(ctx context.Context, names ...string) error
+func (s *Session) StopApplication(ctx context.Context, names ...string) error
+func (s *Session) SaveConfiguration(ctx context.Context) error
+func (s *Session) ActivateConfiguration(ctx context.Context, files ...string) (objects.ActivationResult, error)
+```
+
+What these do is the device's to define, and many devices support none of them:
+that comes back as `dnp3.ErrNotSupported`. The application requests need at
+least one name. `ActivateConfiguration` takes files the outstation already holds
+and returns a status for each; a nil error means the request was accepted, not
+that every file was.
 
 ## Handler
 
