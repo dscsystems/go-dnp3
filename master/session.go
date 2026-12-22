@@ -529,9 +529,11 @@ func resetTimer(t *time.Timer, d time.Duration) {
 	t.Reset(d)
 }
 
-// runDueTask sends the next due task if nothing is in flight.
+// runDueTask sends the next due task if nothing is in flight. A confirmed link
+// may still be waiting for the acknowledgement of the last fragment, such as
+// the application confirmation of the previous response; the task waits too.
 func (s *Session) runDueTask(w io.Writer) {
-	if s.inflight != nil {
+	if s.inflight != nil || s.stack.Busy() {
 		return
 	}
 	t, ok := s.sched.peek()

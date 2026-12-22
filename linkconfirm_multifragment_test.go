@@ -190,3 +190,74 @@ func TestConfirmedLinkRetransmitsAtTheLinkTimeout(t *testing.T) {
 		t.Fatalf("first retransmission took %v; the link timeout is %v", elapsed, linkTimeout)
 	}
 }
+
+// slowReadChannel hands out connections on which everything arrives late.
+type slowReadChannel struct {
+	channel.Channel
+	delay time.Duration
+}
+
+func (c slowReadChannel) Connect(ctx context.Context) (io.ReadWriteCloser, error) {
+	conn, err := c.Channel.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return slowReadConn{conn, c.delay}, nil
+}
+
+type slowReadConn struct {
+	io.ReadWriteCloser
+	delay time.Duration
+}
+
+func (c slowReadConn) Read(p []byte) (int, error) {
+	n, err := c.ReadWriteCloser.Read(p)
+	time.Sleep(c.delay)
+	return n, err
+}
+
+// A response carrying events is confirmed, and on a confirmed link that
+// confirmation itself awaits an acknowledgement. The poll is already complete
+// by then, so the next request used to be sent while the link was still busy
+// and failed with "a fragment is already in flight".
+func TestConfirmedLinkRequestWaitsForTheConfirmation(t *testing.T) {
+	mch, och := channel.Pipe()
+	out := outstation.New(outstation.Config{
+		LocalAddr: 10, RemoteAddr: 1,
+		Database:        outstation.DatabaseConfig{Binary: 1, DefaultClass: dnp3.Class1},
+		UseLinkConfirms: true,
+		LinkTimeout:     time.Second,
+		LinkRetries:     3,
+	}, nil, nil)
+	m := master.New(master.Config{
+		LocalAddr: 1, RemoteAddr: 10,
+		ResponseTimeout: 3 * time.Second,
+		UseLinkConfirms: true,
+		LinkTimeout:     time.Second,
+		LinkRetries:     3,
+	}, nil)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); _ = out.Run(ctx, och) }()
+	go func() { defer wg.Done(); _ = m.Run(ctx, slowReadChannel{mch, 5 * time.Millisecond}) }()
+	t.Cleanup(func() {
+		cancel()
+		_ = mch.Close()
+		_ = och.Close()
+		wg.Wait()
+	})
+	waitFor(t, 3*time.Second, func() bool { return m.Connected() })
+
+	pollCtx, pollCancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer pollCancel()
+	for i := range 10 {
+		out.Update(func(db *outstation.Database) {
+			db.UpdateBinary(0, dnp3.Binary{Value: i%2 == 0, Flags: dnp3.Online})
+		})
+		if err := m.ScanClasses(pollCtx, dnp3.Class1); err != nil {
+			t.Fatalf("poll %d: %v", i, err)
+		}
+	}
+}
