@@ -1001,6 +1001,36 @@ to call from any goroutine**: each hands a task to the session goroutine and
 waits for it to finish, so no caller ever touches protocol state directly. They
 all block until the outstation answers or `ctx` is done.
 
+### Cancellation and concurrency
+
+When `ctx` ends, the method returns `ctx.Err()` and the session gives the
+request up:
+
+- A request not yet sent is never sent, however long it has been queued.
+- A sequence goes no further. No OPERATE follows a cancelled SELECT, no time
+  write follows a cancelled time measurement, and no further file block is
+  asked for or sent.
+- Once the method has returned, the session no longer touches the results,
+  writer or reader belonging to that call.
+- **A request already transmitted cannot be recalled.** A control that reached
+  the outstation may still operate. After cancelling one, read the status
+  point to learn what happened; do not assume nothing moved.
+
+| Methods | Effect of cancellation |
+| --- | --- |
+| Reads, scans, attribute, time, freeze, unsolicited, restart and management requests | The response to a request already sent is still received; data in it still reaches the `Handler`, which is not tied to any one call |
+| `DirectOperate`, `SelectAndOperate`, `DirectOperateNoReply` | As above. Under SAv5 a challenge for a cancelled request is left unanswered, so the outstation does not carry it out |
+| `ReadFile`, `WriteFile`, `AppendFile` and their helpers | The open handle is released (a read is closed, a write aborted). The method waits up to `ResponseTimeout` for that; past it, the release carries on in the session |
+| `AddPeriodicScan` | `ctx` only bounds queueing the scan. Once queued it runs for the life of the session |
+
+Cancellation waits for a callback already running: a `dst.Write` or `src.Read`
+that blocks stalls the session, and delays the return, until it gives up. Use a
+writer and reader that cannot block indefinitely.
+
+Methods may be called concurrently. Requests run one at a time, in the order
+the session takes them. `Handler` methods are called from the session
+goroutine; calling a blocking request method from one deadlocks.
+
 ## Config
 
 ```go
@@ -1154,6 +1184,13 @@ A multi-command request can partially succeed. `OK` is false unless every status
 is `CommandSuccess`, because treating a partial success as success would tell an
 operator a breaker operated when it did not.
 
+The outstation's echo is checked against the request, object by object. Each
+sent command needs an echo with the same group, variation and index, and a
+successful one must carry the same values. A command that is missing or does not
+match is reported as `CommandUndefined`, extra echoed objects fail the request,
+and `SelectAndOperate` sends no OPERATE unless the whole SELECT was confirmed.
+When nothing at all was echoed, `Statuses` is empty.
+
 ## Device attributes
 
 ```go
@@ -1217,12 +1254,23 @@ at `MaxFileSize`.
 
 `WriteFile` takes the size up front because the open command carries it: an
 outstation deciding whether it has room asks before the first block, not after
-the last.
+the last. Exactly `size` octets are read from `src`: anything after them is left
+unread, and a `src` that ends early fails with `io.ErrUnexpectedEOF` and the
+transfer is aborted.
 
-A failure part way through still closes the file, even when the caller's context
-is already cancelled. An outstation left holding a handle refuses the next
-transfer until its own timeout expires, so skipping the close would lock the
-master out of the device it was talking to.
+A failure or a cancellation part way through releases the handle: a read is
+closed, and a write is aborted so the partial file is not committed. An
+outstation left holding a handle refuses the next transfer until its own
+timeout expires. The release is an attempt, not a guarantee: it cannot be sent
+over a lost connection, and a lost open response leaves the master with no
+handle to release. See [Cancellation and concurrency](#cancellation-and-concurrency).
+
+Every response is matched to its request: the request identifier on open, close,
+delete and file-info answers, the handle on data blocks and close, and the
+handle and block number on write acknowledgements. A mismatch or an unreadable
+status object fails the call with `dnp3.ErrMalformed`, as does a close or
+delete answered without a status. A written block acknowledged with an empty
+response is accepted, and the close reports whether the file landed.
 
 Errors come back in two kinds. A transport failure — a timeout, a dropped link —
 wraps the usual sentinels. An outstation that refused the operation wraps
@@ -1284,7 +1332,9 @@ transit delay is measured rather than assumed.
 which also zeroes the running counters). `FreezeAtTime` freezes them at a time
 and again every `interval` when that is non-zero. A refusal comes back as
 `dnp3.ErrRejected`, or `dnp3.ErrNotSupported` for `NO_FUNC_CODE_SUPPORT`; a time
-already past with no interval is refused.
+already past with no interval is refused. The wire carries the interval in whole
+milliseconds, so a positive interval under one millisecond, a negative one or
+one over 2^32-1 ms is `ErrBadConfig`, from `FreezeAtTime` and `Freeze` alike.
 
 `Freeze` is the general form. `FreezeRequest` chooses the points — counters
 (group 20), analog inputs (group 30), all of them or an index range — and
@@ -1733,8 +1783,14 @@ outstation.DatabaseConfig{
 }
 ```
 
-A read of a range with gaps reports the points that exist and sets
-`PARAMETER_ERROR` for the rest, and a command for a missing output is refused.
+A read naming points that do not exist, whether a gap or past the end, reports
+the ones that do and sets `PARAMETER_ERROR`; this covers static, deadband
+(group 34) and virtual terminal (group 112) reads. A command for a missing
+output is refused.
+
+**Migrating:** because `Indexes` is a map, `DatabaseConfig` (and so `Config`)
+cannot be compared with `==` or used as a map key. Compare the fields you care
+about, or use `reflect.DeepEqual`.
 Storage is kept up to the highest index of each type. `TimeAndInterval` cannot
 be listed.
 

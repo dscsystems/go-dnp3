@@ -280,6 +280,37 @@ if iin := m.LastIIN(); iin.HasError() {
 `RestartsSeen` climbing steadily means a device that keeps rebooting — worth an
 alarm, because each restart throws away its event buffer.
 
+### Cancelling a request
+
+Cancelling the context, or letting its deadline pass, stops the request: if it
+has not been sent it never will be, and no later step of a sequence follows.
+It cannot undo what is already on the wire, so after a cancelled or timed-out
+control, read the status point before trying again. The full rules are in the
+[API reference](api.md#cancellation-and-concurrency).
+
+### Freezing, classes and device management
+
+```go
+// Freeze the first four counters at midnight and hourly after, unanswered.
+err := m.Freeze(ctx, master.FreezeRequest{
+	Points:   []master.PointSet{master.PointRange(20, 0, 3)},
+	At:       midnight,
+	Interval: time.Hour, // whole milliseconds
+	NoReply:  true,
+})
+
+// Move analog inputs 0..9 to event class 2.
+err = m.AssignClass(ctx, dnp3.Class2, master.PointRange(30, 0, 9))
+
+// What these do is the device's to define; many support none of them.
+err = m.StopApplication(ctx, "logic")
+err = m.SaveConfiguration(ctx)
+result, err := m.ActivateConfiguration(ctx, "/config/new.ini")
+if errors.Is(err, dnp3.ErrNotSupported) {
+	// the device has no such function
+}
+```
+
 ---
 
 ## Building an outstation
@@ -446,6 +477,34 @@ func main() {
 }
 ```
 
+### Gapped indexes and freeze events
+
+A count gives points `0..n-1`. A device whose indexes have gaps lists them:
+
+```go
+Database: outstation.DatabaseConfig{
+	Binary:  8,
+	Indexes: map[dnp3.PointType][]uint16{dnp3.TypeAnalog: {0, 1, 100, 2000}},
+
+	// A freeze raises events only for the values it changed.
+	FrozenEventsOnChange: true,
+},
+```
+
+### Observing link status and broadcasts
+
+The `Application` may also implement either of these. Both run on the session
+goroutine and must not block.
+
+```go
+// app embeds outstation.NopApplication.
+func (a *app) LinkStatusRequested(source uint16) { a.lastHeard.Store(time.Now().Unix()) }
+
+func (a *app) BroadcastReceived(b outstation.Broadcast) {
+	log.Printf("broadcast %v from %d", b.Function, b.Source)
+}
+```
+
 ### The rules that matter
 
 **Update from `Session.Update`, not from `Database()` directly.** The database is
@@ -509,8 +568,8 @@ ch := channel.SerialChannel(channel.SerialConfig{
 	StopBits: channel.StopBits1,
 }, channel.DefaultRetry)
 
-// UDP. Empty RemoteAddr means "reply to whoever writes first", which is what
-// an outstation wants; a master sets it.
+// UDP. Empty RemoteAddr means "reply to whoever wrote last", which is what an
+// outstation wants; a master sets it. PinPeer keeps to one peer.
 ch := channel.UDPChannel(channel.UDPConfig{RemoteAddr: "10.0.0.5:20000"})
 
 // In-process, for tests and demos.
@@ -849,6 +908,8 @@ if err != nil {
 `err` is non-nil when any command failed, and `res` is populated either way.
 `res.OK()` is false unless every status is `SUCCESS`, because treating a partial
 success as success would tell an operator a breaker operated when it did not.
+The echo must also account for every command sent, with the same point and
+values; one it does not is reported `UNDEFINED`.
 
 `DirectOperateNoReply` exists for the cases where no answer is wanted. Nothing
 comes back, so nothing can be checked — it returns as soon as the request is on
@@ -1015,10 +1076,13 @@ if _, err := m.ReadFileBytes(ctx, name); err != nil {
 }
 ```
 
-A transfer that fails part way through still closes the file, even if your
-context has already been cancelled. An outstation left holding a handle refuses
-the next transfer until its own timeout expires, so skipping the close would
-lock you out of the device you were talking to.
+A transfer that fails or is cancelled part way through releases the handle: a
+read is closed and a write aborted. An outstation left holding one refuses the
+next transfer until its own timeout expires. Once the call has returned, your
+writer or reader is no longer used.
+
+`WriteFile` reads exactly `size` octets; a source that ends early is an error,
+not a shorter file.
 
 ### Serving files from an outstation
 
@@ -1431,6 +1495,18 @@ Something is touching `Database()` from outside the session goroutine after
 - Keep polling even with unsolicited reporting enabled.
 - Set `IntegrityOnStartup` so a device restart re-baselines automatically.
 - Prefer `SelectAndOperate` for anything an operator initiates.
+
+### Deployment checklist
+
+| Area | Check |
+| --- | --- |
+| UDP | Set `RemoteAddr` on the master. On the outstation use `PinPeer`, or `AllowedPeers` with `RejectUnlisted`: otherwise any host that can reach the port is served |
+| TLS | Mutual authentication with a CA you control; pin the expected certificates with `TLSConfig.VerifyConnection` if it signs more; set `HandshakeTimeout`; watch `tls.cert_expiring` |
+| Authentication | SAv5 where TLS cannot reach, with a provisioned update key per user and an `Authorize` callback. It is symmetric key only, without remote key management or aggressive mode |
+| Controls | A `CommandHandler` whose `Select` moves nothing; `SelectAndOperate` for operators; `MaxControlsPerRequest`; `FunctionPolicy{ReadOnly: true}` for monitoring-only devices |
+| Timeouts | Context deadlines on every request; `ResponseTimeout` sized to the link; `WriteTimeout` on both ends; `IdleTimeout` and `FrameAssemblyTimeout` on the outstation; `KeepAlive` on the master |
+| After a failure | A cancelled or timed-out control may still have operated: verify from the status point before repeating it |
+| Files | Leave file transfer off unless needed; serve a dedicated directory; require authentication |
 - Run `make check` and `make fuzz-short` if you fork or modify the stack. The
   parsers face bytes from devices you do not control over links that corrupt
   them, which is why fuzzing is part of the normal gate here rather than an

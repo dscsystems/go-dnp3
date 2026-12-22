@@ -34,6 +34,8 @@ res, err = m.DirectOperate(ctx, master.AnalogOutputFloat32(7, 13.75))
 | [User guide](docs/user-guide.md) | How to build a master, an outstation, or a decoder with this. Start here. |
 | [API reference](docs/api.md) | Every exported type and function, package by package. |
 | [Device profile](docs/device-profile.md) | What is supported, in the shape a vendor ships — including the known gaps. |
+| [Interoperability results](docs/interop-results.md) | What was run against other implementations, feature by feature. |
+| [Changelog](CHANGELOG.md) | What changed in each release, with migration notes. |
 | [Security events](docs/security.md) | Reporting attacks and anomalies to a SIEM, the policy that can refuse them, and deployment guidance. |
 | [`SKILL.md`](SKILL.md) | The same ground, condensed for AI coding agents. |
 

@@ -2,8 +2,11 @@ package master
 
 import (
 	"container/heap"
+	"errors"
+	"fmt"
 	"math"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/dscsystems/go-dnp3"
@@ -36,6 +39,16 @@ type task struct {
 	onFragment func(app.Fragment)
 	// onDone runs when the final response fragment arrives.
 	onDone func(app.IIN)
+
+	// op is the caller's request the task belongs to, shared along a chain.
+	// Nil for work nobody can cancel.
+	op *operation
+	// abandon returns the task that lets go of what a cancelled request holds
+	// open on the outstation, or nil.
+	abandon func() *task
+	// bookkeeping marks a task whose response callbacks run even after
+	// cancellation; they must not touch anything the caller owns.
+	bookkeeping bool
 
 	// noResponse marks a request the outstation will not answer, so the task
 	// completes as soon as it is on the wire.
@@ -349,6 +362,66 @@ type scheduler struct {
 	pushN uint64
 }
 
+// operation is one caller's request, shared by every task it chains. The
+// session goroutine runs each task's callbacks under mu, so once cancel has
+// returned nothing touches the caller's results or buffers again.
+type operation struct {
+	mu        sync.Mutex
+	cancelled bool
+	// sent records that something has gone to the outstation.
+	sent bool
+}
+
+// errAbandoned completes a task whose caller has given up.
+var errAbandoned = errors.New("master: request abandoned by its caller")
+
+// cancel gives the request up, waiting for any callback in progress. It
+// reports whether anything had been sent.
+func (o *operation) cancel() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.cancelled = true
+	return o.sent
+}
+
+func (o *operation) isCancelled() bool {
+	if o == nil {
+		return false
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.cancelled
+}
+
+// whileWanted runs fn unless the request was cancelled, and reports whether
+// it ran.
+func (t *task) whileWanted(fn func()) bool {
+	if t.op == nil {
+		fn()
+		return true
+	}
+	t.op.mu.Lock()
+	defer t.op.mu.Unlock()
+	if t.op.cancelled {
+		return false
+	}
+	fn()
+	return true
+}
+
+// onResponse runs a callback that reads a response. A bookkeeping task runs it
+// even after cancellation, because the session still has to know what the
+// outstation is holding open.
+func (t *task) onResponse(fn func()) {
+	if !t.bookkeeping || t.op == nil {
+		t.whileWanted(fn)
+		return
+	}
+	t.op.mu.Lock()
+	defer t.op.mu.Unlock()
+	fn()
+}
+
 func (s *scheduler) push(t *task) {
 	// The push order is the final tiebreaker, so tasks that are due at the
 	// same instant with the same priority run in the order they were queued.
@@ -452,6 +525,16 @@ func newFreezeTask(clear bool, points []PointSet) *task {
 
 // newFreezeAtTimeTask asks the outstation to freeze points at a time,
 // and again every interval when that is non-zero.
+// checkFreezeInterval rejects an interval the wire cannot carry: it counts
+// whole milliseconds, and zero means the freeze does not repeat.
+func checkFreezeInterval(interval time.Duration) error {
+	if interval < 0 || interval > 0 && interval < time.Millisecond ||
+		interval/time.Millisecond > math.MaxUint32 {
+		return fmt.Errorf("master: %w: freeze interval %v", dnp3.ErrBadConfig, interval)
+	}
+	return nil
+}
+
 func newFreezeAtTimeTask(at time.Time, interval time.Duration, points []PointSet) *task {
 	data := objects.AppendTime48(nil, dnp3.Now(at))
 	ms := uint32(interval / time.Millisecond)

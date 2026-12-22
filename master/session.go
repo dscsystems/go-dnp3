@@ -550,6 +550,10 @@ func (s *Session) runDueTask(w io.Writer) {
 // operate on consecutive sequence numbers.
 func (s *Session) sendTask(w io.Writer, t *task) {
 	t.failure = nil
+	if t.op.isCancelled() {
+		s.completeTask(t, errAbandoned)
+		return
+	}
 	if s.cfg.SecureAuthentication != nil && t.funcCode != app.FuncAuthRequest && !s.securityReady() {
 		s.sendTask(w, s.newSessionKeysTask(t))
 		return
@@ -569,8 +573,16 @@ func (s *Session) sendTask(w io.Writer, t *task) {
 		s.completeTask(t, err)
 		return
 	}
-	if err := t.build(b); err != nil {
-		s.completeTask(t, err)
+	var buildErr error
+	if !t.whileWanted(func() {
+		if buildErr = t.build(b); buildErr == nil && t.op != nil {
+			t.op.sent = true
+		}
+	}) {
+		buildErr = errAbandoned
+	}
+	if buildErr != nil {
+		s.completeTask(t, buildErr)
 		return
 	}
 
@@ -627,6 +639,20 @@ func (s *Session) completeTask(t *task, err error) {
 		s.bump(func(st *Stats) { st.TasksFailed++ })
 	} else {
 		s.bump(func(st *Stats) { st.TasksSucceeded++ })
+	}
+
+	if t.op.isCancelled() {
+		// Let go of whatever the request still holds on the outstation. Over
+		// a lost connection there is nothing to send it on.
+		if t.abandon != nil && !errors.Is(err, dnp3.ErrNoConnection) {
+			if release := t.abandon(); release != nil {
+				// The caller is waiting on the release, not on this task,
+				// and it goes ahead of everything queued.
+				release.done, t.done = t.done, nil
+				s.sched.push(release)
+			}
+		}
+		err = errAbandoned
 	}
 
 	if t.period > 0 {
@@ -831,7 +857,7 @@ func (s *Session) onSolicited(w io.Writer, r stack.Received, frag app.Fragment) 
 
 	s.deliver(frag, false)
 	if t.onFragment != nil {
-		t.onFragment(frag)
+		t.onResponse(func() { t.onFragment(frag) })
 	}
 	s.remoteRejected(r, frag, t)
 
@@ -849,7 +875,7 @@ func (s *Session) onSolicited(w io.Writer, r stack.Received, frag app.Fragment) 
 	s.inflight = nil
 	s.secm.lastSeq, s.secm.hasLastSeq = seq, true
 	if t.onDone != nil {
-		t.onDone(frag.Header.IIN)
+		t.onResponse(func() { t.onDone(frag.Header.IIN) })
 	}
 	if t.failure == nil && frag.Header.IIN&app.RequestErrorMask == 0 {
 		s.unsolicitedMask(t)
@@ -862,7 +888,12 @@ func (s *Session) onSolicited(w io.Writer, r stack.Received, frag app.Fragment) 
 	// A chained task runs immediately rather than going back to the
 	// scheduler, so nothing can be interleaved between the two.
 	if t.next != nil {
-		if nt := t.next(); nt != nil {
+		// A cancelled request goes no further: in particular, a SELECT
+		// nobody is waiting on is never followed by its OPERATE.
+		var nt *task
+		t.whileWanted(func() { nt = t.next() })
+		if nt != nil {
+			nt.op = t.op
 			nt.done, t.done = t.done, nil
 			s.completeTask(t, nil)
 			s.sendTask(w, nt)

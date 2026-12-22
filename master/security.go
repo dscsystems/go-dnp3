@@ -46,7 +46,8 @@ func (s *Session) newSessionKeysTask(next *task) *task {
 	cfg := s.cfg.SecureAuthentication
 	var status objects.AuthKeyStatus
 	var control, monitor, changeASDU []byte
-	change := &task{name: "auth-key-change", funcCode: app.FuncAuthRequest, priority: priorityStartup, startup: next.startup}
+	change := &task{name: "auth-key-change", funcCode: app.FuncAuthRequest, priority: priorityStartup, startup: next.startup,
+		op: next.op, abandon: next.abandon}
 	change.build = func(b *app.Builder) error {
 		control = make([]byte, 32)
 		monitor = make([]byte, 32)
@@ -111,7 +112,8 @@ func (s *Session) newSessionKeysTask(next *task) *task {
 			Detail: fmt.Sprintf("session keys changed for user %d", cfg.User)})
 	}
 	change.next = func() *task { return next }
-	request := &task{name: "auth-key-status", funcCode: app.FuncAuthRequest, priority: priorityStartup, startup: next.startup}
+	request := &task{name: "auth-key-status", funcCode: app.FuncAuthRequest, priority: priorityStartup, startup: next.startup,
+		op: next.op, abandon: next.abandon}
 	request.build = func(b *app.Builder) error {
 		if cfg.User == 0 || (len(cfg.UpdateKey) != 16 && len(cfg.UpdateKey) != 32) {
 			return security.ErrAuthentication
@@ -182,6 +184,12 @@ func (s *Session) onAuthenticationResponse(w io.Writer, r stack.Received, f app.
 		s.authFailed(f, why)
 		s.inflight = nil
 		s.completeTask(t, security.ErrAuthentication)
+		return
+	}
+	if t.op.isCancelled() {
+		// Without the reply the outstation does not carry the request out.
+		s.inflight = nil
+		s.completeTask(t, errAbandoned)
 		return
 	}
 	mac := security.MAC(s.security.control, f.Raw, s.security.lastRequest)

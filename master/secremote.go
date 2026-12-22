@@ -102,7 +102,8 @@ func (s *Session) remoteRejected(r stack.Received, frag app.Fragment, t *task) {
 	}
 	switch t.funcCode {
 	case app.FuncSelect, app.FuncOperate, app.FuncDirectOperate:
-		for i, st := range parseCommandStatuses(frag) {
+		for i, c := range parseCommandEcho(frag) {
+			st := dnp3.CommandStatus(c.data[len(c.data)-1])
 			if st.OK() {
 				continue
 			}

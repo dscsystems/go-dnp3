@@ -3,7 +3,6 @@ package master
 import (
 	"context"
 	"fmt"
-	"math"
 	"time"
 
 	"github.com/dscsystems/go-dnp3"
@@ -152,8 +151,8 @@ func (s *Session) Freeze(ctx context.Context, req FreezeRequest) error {
 		t = newFreezeTask(req.Clear, points)
 	case req.Clear:
 		return fmt.Errorf("master: %w: a freeze at a time cannot clear", dnp3.ErrBadConfig)
-	case req.Interval < 0 || req.Interval/time.Millisecond > math.MaxUint32:
-		return fmt.Errorf("master: %w: freeze interval %v", dnp3.ErrBadConfig, req.Interval)
+	case checkFreezeInterval(req.Interval) != nil:
+		return checkFreezeInterval(req.Interval)
 	default:
 		t = newFreezeAtTimeTask(req.At, req.Interval, points)
 	}

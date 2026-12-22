@@ -2,8 +2,8 @@ package master
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"math"
 	"time"
 
 	"github.com/dscsystems/go-dnp3"
@@ -21,8 +21,14 @@ import (
 // session goroutine, which clears the field when it finishes — reading t.done
 // here afterwards would be a race on a field the session owns.
 func (s *Session) run(ctx context.Context, t *task) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	op := &operation{}
 	done := make(chan error, 1)
-	t.done = done
+	t.op, t.done = op, done
+	// The session goroutine owns t once it is submitted.
+	releases := t.abandon != nil
 
 	select {
 	case s.submit <- t:
@@ -34,8 +40,32 @@ func (s *Session) run(ctx context.Context, t *task) error {
 	case err := <-done:
 		return err
 	case <-ctx.Done():
-		return ctx.Err()
 	}
+
+	// Cancel before returning: the session then discards what is unsent, sends
+	// no further step, and leaves the caller's results and buffers alone.
+	sent := op.cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errAbandoned) {
+			return err // it finished before the cancellation took hold
+		}
+		return ctx.Err()
+	default:
+	}
+
+	// A request that holds something open on the outstation is given one
+	// response timeout to let go of it.
+	if sent && releases {
+		timer := time.NewTimer(s.cfg.ResponseTimeout)
+		defer timer.Stop()
+		select {
+		case err := <-done:
+			s.log.Debug("cancelled request released", "err", err)
+		case <-timer.C:
+		}
+	}
+	return ctx.Err()
 }
 
 // ScanClasses reads the given classes once and waits for the response.
@@ -245,8 +275,8 @@ func (s *Session) FreezeCountersNoReply(ctx context.Context, clear bool) error {
 // [Session.Freeze] also freezes analog inputs or chosen points, and can ask
 // for no response.
 func (s *Session) FreezeAtTime(ctx context.Context, at time.Time, interval time.Duration) error {
-	if interval < 0 || interval/time.Millisecond > math.MaxUint32 {
-		return fmt.Errorf("master: %w: freeze interval %v", dnp3.ErrBadConfig, interval)
+	if err := checkFreezeInterval(interval); err != nil {
+		return err
 	}
 	return s.runChecked(ctx, "freeze at time", newFreezeAtTimeTask(at, interval, []PointSet{AllPoints(20)}))
 }

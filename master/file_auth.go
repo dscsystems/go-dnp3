@@ -24,7 +24,7 @@ func (s *Session) AuthenticateFile(ctx context.Context, user, password string) (
 }
 
 func newFileAuthTask(t *transfer, credentials FileCredentials, next *task) *task {
-	return &task{name: "file-authenticate", funcCode: app.FuncAuthenticateFile, priority: priorityCommand,
+	return &task{name: "file-authenticate", funcCode: app.FuncAuthenticateFile, priority: priorityCommand, abandon: t.release,
 		build: func(b *app.Builder) error {
 			if len(credentials.User)+len(credentials.Password) > app.MaxFreeFormatObject-objects.FileAuthSize {
 				return dnp3.ErrBadConfig
