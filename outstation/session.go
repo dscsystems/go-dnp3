@@ -1684,12 +1684,26 @@ func (s *Session) readDeadbands(b *responseBuilder, h app.ObjectHeader) {
 			return
 		}
 		stop = min(stop, uint16(n-1))
-		var data []byte
-		for i := int(start); i <= int(stop); i++ {
-			_, cfg, _ := s.db.Analog(uint16(i))
-			data = appendDeadband(data, variation, cfg.Deadband)
+		// A header per fragment's worth of points: one header cannot be split
+		// across fragments, and a few hundred deadbands outgrow one.
+		width := 4
+		if variation == 1 {
+			width = 2
 		}
-		b.add(rangeObjectHeader(objects.GV(34, variation), start, stop, data))
+		for i := int(start); i <= int(stop); {
+			fit := (b.room() - app.ObjectHeaderSize - 4) / width // 4: a 16-bit range
+			if fit < 1 && len(b.cur) > 0 {
+				b.flush()
+				continue
+			}
+			first, last := i, min(i+max(fit, 1)-1, int(stop))
+			data := make([]byte, 0, (last-first+1)*width)
+			for ; i <= last; i++ {
+				_, cfg, _ := s.db.Analog(uint16(i))
+				data = appendDeadband(data, variation, cfg.Deadband)
+			}
+			b.add(rangeObjectHeader(objects.GV(34, variation), uint16(first), uint16(last), data))
+		}
 	}) {
 		s.iin = s.iin.Set(app.IINParameterError)
 	}
