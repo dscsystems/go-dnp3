@@ -397,13 +397,54 @@ func TestCancelledTransferIsReleasedAndLeavesBuffersAlone(t *testing.T) {
 	})
 }
 
-func TestSubMillisecondFreezeIntervalIsRefused(t *testing.T) {
+// cancellingWriter gives the request up from inside the transfer and fails.
+type cancellingWriter struct{ cancel context.CancelFunc }
+
+var errDiskFull = errors.New("disk full")
+
+func (w cancellingWriter) Write([]byte) (int, error) { w.cancel(); return 0, errDiskFull }
+
+// A transfer that fails as its caller gives up is never a success, and the
+// handle is let go of either way.
+func TestFailedTransferCancelledAtTheEndIsNotSuccess(t *testing.T) {
+	for range 20 {
+		f := &fileAnswers{data: []byte("hello")}
+		m, peer := startScripted(t, f.reply(t))
+		ctx, cancel := context.WithCancel(t.Context())
+		_, err := m.ReadFile(ctx, "a", cancellingWriter{cancel})
+		if !errors.Is(err, errDiskFull) && !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v", err)
+		}
+		peer.eventually(t, app.FuncCloseFile)
+	}
+}
+
+// A cancellation landing between two steps of a chain leaves one release, not
+// one for each step.
+func TestCancelBetweenChainStepsReleasesOnce(t *testing.T) {
+	s := New(Config{}, nil)
+	tr := &transfer{handle: testHandle}
+	old := &task{op: &operation{}, done: make(chan error, 1), abandon: tr.release}
+	next := &task{abandon: tr.release}
+	old.op.cancel()
+	s.handOver(old, next)
+	if n := s.sched.len(); n != 0 {
+		t.Errorf("the finished step queued %d releases", n)
+	}
+	if next.done == nil {
+		t.Error("the caller's request was not handed on")
+	}
+}
+
+func TestPartMillisecondFreezeIntervalIsRefused(t *testing.T) {
 	m := New(Config{}, nil)
 	at := time.Now().Add(time.Hour)
-	if err := m.FreezeAtTime(t.Context(), at, time.Microsecond); !errors.Is(err, dnp3.ErrBadConfig) {
-		t.Errorf("FreezeAtTime: %v", err)
-	}
-	if err := m.Freeze(t.Context(), FreezeRequest{At: at, Interval: time.Microsecond}); !errors.Is(err, dnp3.ErrBadConfig) {
-		t.Errorf("Freeze: %v", err)
+	for _, interval := range []time.Duration{time.Microsecond, 1500 * time.Microsecond, -time.Millisecond} {
+		if err := m.FreezeAtTime(t.Context(), at, interval); !errors.Is(err, dnp3.ErrBadConfig) {
+			t.Errorf("FreezeAtTime(%v): %v", interval, err)
+		}
+		if err := m.Freeze(t.Context(), FreezeRequest{At: at, Interval: interval}); !errors.Is(err, dnp3.ErrBadConfig) {
+			t.Errorf("Freeze(%v): %v", interval, err)
+		}
 	}
 }

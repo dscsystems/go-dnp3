@@ -30,8 +30,9 @@ The API is not stable yet: a minor version may change it. Pin a version.
   aborted; it used to send a short file.
 - File responses must match the request identifier, handle and block. A close
   or delete answered without a status is now `dnp3.ErrMalformed`.
-- `FreezeAtTime` and `Freeze` reject a positive interval under one millisecond,
-  which used to be sent as "do not repeat".
+- `FreezeAtTime` and `Freeze` reject an interval that is not a whole number of
+  milliseconds. A part of one used to be dropped, so an interval under one
+  millisecond was sent as "do not repeat".
 - Reads of deadbands and virtual terminals naming missing points now set
   `PARAMETER_ERROR`, or `OBJECT_UNKNOWN` where the device has none of the type.
 

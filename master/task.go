@@ -368,6 +368,9 @@ type scheduler struct {
 type operation struct {
 	mu        sync.Mutex
 	cancelled bool
+	// settled records that the request finished while still wanted, after
+	// which cancelling it has no effect.
+	settled bool
 	// sent records that something has gone to the outstation.
 	sent bool
 }
@@ -376,12 +379,29 @@ type operation struct {
 var errAbandoned = errors.New("master: request abandoned by its caller")
 
 // cancel gives the request up, waiting for any callback in progress. It
-// reports whether anything had been sent.
-func (o *operation) cancel() bool {
+// reports whether anything had been sent, and whether the request had already
+// finished, in which case its outcome stands and it is not cancelled.
+func (o *operation) cancel() (sent, settled bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.cancelled = true
-	return o.sent
+	if !o.settled {
+		o.cancelled = true
+	}
+	return o.sent, o.settled
+}
+
+// settle reports whether the request was cancelled. When it was not and final
+// is set, the request is finishing and can no longer be cancelled.
+func (o *operation) settle(final bool) (cancelled bool) {
+	if o == nil {
+		return false
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if final && !o.cancelled {
+		o.settled = true
+	}
+	return o.cancelled
 }
 
 func (o *operation) isCancelled() bool {
@@ -523,18 +543,18 @@ func newFreezeTask(clear bool, points []PointSet) *task {
 	}
 }
 
-// newFreezeAtTimeTask asks the outstation to freeze points at a time,
-// and again every interval when that is non-zero.
 // checkFreezeInterval rejects an interval the wire cannot carry: it counts
 // whole milliseconds, and zero means the freeze does not repeat.
 func checkFreezeInterval(interval time.Duration) error {
-	if interval < 0 || interval > 0 && interval < time.Millisecond ||
+	if interval < 0 || interval%time.Millisecond != 0 ||
 		interval/time.Millisecond > math.MaxUint32 {
 		return fmt.Errorf("master: %w: freeze interval %v", dnp3.ErrBadConfig, interval)
 	}
 	return nil
 }
 
+// newFreezeAtTimeTask asks the outstation to freeze points at a time,
+// and again every interval when that is non-zero.
 func newFreezeAtTimeTask(at time.Time, interval time.Duration, points []PointSet) *task {
 	data := objects.AppendTime48(nil, dnp3.Now(at))
 	ms := uint32(interval / time.Millisecond)

@@ -641,7 +641,8 @@ func (s *Session) completeTask(t *task, err error) {
 		s.bump(func(st *Stats) { st.TasksSucceeded++ })
 	}
 
-	if t.op.isCancelled() {
+	// Only the task holding the completion channel ends the caller's request.
+	if t.op.settle(t.done != nil) {
 		// Let go of whatever the request still holds on the outstation. Over
 		// a lost connection there is nothing to send it on.
 		if t.abandon != nil && !errors.Is(err, dnp3.ErrNoConnection) {
@@ -893,12 +894,23 @@ func (s *Session) onSolicited(w io.Writer, r stack.Received, frag app.Fragment) 
 		var nt *task
 		t.whileWanted(func() { nt = t.next() })
 		if nt != nil {
-			nt.op = t.op
-			nt.done, t.done = t.done, nil
-			s.completeTask(t, nil)
+			s.handOver(t, nt)
 			s.sendTask(w, nt)
 			return
 		}
+	}
+	s.completeTask(t, nil)
+}
+
+// handOver completes one step of a chain and passes the caller's request on to
+// the next.
+func (s *Session) handOver(t, nt *task) {
+	nt.op = t.op
+	nt.done, t.done = t.done, nil
+	// What is held open on the outstation is now the next step's to let go of:
+	// a cancellation landing here must not release it twice.
+	if nt.abandon != nil {
+		t.abandon = nil
 	}
 	s.completeTask(t, nil)
 }

@@ -44,7 +44,10 @@ func (s *Session) run(ctx context.Context, t *task) error {
 
 	// Cancel before returning: the session then discards what is unsent, sends
 	// no further step, and leaves the caller's results and buffers alone.
-	sent := op.cancel()
+	sent, settled := op.cancel()
+	if settled {
+		return <-done // it finished before the cancellation could take hold
+	}
 	select {
 	case err := <-done:
 		if !errors.Is(err, errAbandoned) {
